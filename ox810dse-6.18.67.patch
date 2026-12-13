@@ -11876,8 +11876,8 @@ diff -ruN a/drivers/ata/Makefile b/drivers/ata/Makefile
  obj-$(CONFIG_SATA_HIGHBANK)	+= sata_highbank.o libahci.o
 diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 --- a/drivers/ata/sata_ox810se.c	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/ata/sata_ox810se.c	2026-12-08 07:17:26.000000000 +0300
-@@ -0,0 +1,2342 @@
++++ b/drivers/ata/sata_ox810se.c	2026-12-11 18:02:11.000000000 +0300
+@@ -0,0 +1,2524 @@
 +/**************************************************************************
 + *
 + *  Copyright (c) 2007 Oxford Semiconductor Ltd.
@@ -11927,11 +11927,14 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +#include <linux/reset.h>
 +#include <linux/gpio/consumer.h>
 +#include <linux/version.h>
++#include <linux/workqueue.h>
 +
 +//#define SATA_USE_RESOURCES_BY_DT
 +//#define SATA_USE_NEW_ADMA_DRIVER
++#define SATA_OXNAS_BUG6320_CHECK
 +#undef SATA_USE_RESOURCES_BY_DT
 +#undef SATA_USE_NEW_ADMA_DRIVER
++//#undef SATA_OXNAS_BUG6320_CHECK
 +
 +#ifndef SATA_USE_RESOURCES_BY_DT
 +#include <mach/hardware.h>
@@ -12003,6 +12006,7 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	CORE_RESET_DELAY_MS = 20,
 +	SRST_WAIT_MS = ATA_WAIT_AFTER_RESET,
 +	ABORT_WAIT_MS = 5000,
++	HOTPLUG_POLL_MS = 2000,
 +};
 +
 +/* Retries */
@@ -12018,7 +12022,7 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +enum {
 +	SATA_OXNAS_MAX_SG = CONFIG_ARCH_OXNAS_MAX_SATA_SG_ENTRIES,
 +	SATA_OXNAS_MAX_SECTORS = 4095,
-+#ifdef CONFIG_OX810SATA_SINGLE_SATA
++#ifdef CONFIG_SATA_OXNAS_SINGLE_SATA
 +	SATA_OXNAS_MAX_PORTS = 1,
 +#else
 +	SATA_OXNAS_MAX_PORTS = 2,
@@ -12149,7 +12153,8 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +
 +enum {
 +	/* Sata core debug1 register bits */
-+	CORE_PORT0_DATA_DIR = 1 << 20,
++	CORE_PORT0_DATA_DIR = 1UL << 20,
++	CORE_PORT1_DATA_DIR = 1UL << 21,
 +
 +	/** sata core control register bits */
 +	SCTL_CLR_ERR = 0x00003016,
@@ -12163,14 +12168,11 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	COREINT_PORT0 = COREINT_PORT0_HOST | COREINT_PORT0_END,
 +	/* Interrupts from the RAID controller only */
 +	COREINT_RAID = 0x00008000,
-+	COREINT_NORMAL_USED = SATA_OXNAS_ALL_PORTS(COREINT_PORT0),
-+	COREINT_RAID_USED = COREINT_RAID | COREINT_NORMAL_USED,
 +	CORERAW_PORT0_HOST = COREINT_PORT0_HOST << 16,
 +	CORERAW_PORT0_END = COREINT_PORT0_END << 16,
 +
 +	/* The bits in the IDLE_STATUS that, when set indicate an idle core */
 +	CORE_PORT0_IDLE = 1 << 18,
-+	CORE_IDLE = SATA_OXNAS_ALL_PORTS(CORE_PORT0_IDLE),
 +
 +	/** Device Control register bits */
 +	DEVICE_CONTROL_DMABT = 1 << 4,
@@ -12218,6 +12220,10 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +MODULE_AUTHOR(DRIVER_AUTHOR);
 +MODULE_DESCRIPTION(DRIVER_DESC);
 +
++static int hotplug_poll = 1;
++module_param(hotplug_poll, int, 0644);
++MODULE_PARM_DESC(hotplug_poll, "SATA hot-plug link poller (1 = on, default)");
++
 +/**************************************************************************
 +* TYPEDEF
 +**************************************************************************/
@@ -12238,6 +12244,14 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	struct ata_port_operations port_ops;
 +	ox810se_sata_port_priv_t ports_priv[SATA_OXNAS_MAX_PORTS];
 +	struct ata_port *active_ap;
++	// hot-plug poller
++	struct delayed_work hotplug_work;
++	bool hotplug_poll_active;
++	bool port_present[SATA_OXNAS_MAX_PORTS];
++	// Owner of the shared ADMA channel. Placed in qc_issue() before start 
++	// DMA, removed in dma_callback() (engine finished) and dma_abort(). 
++	// NOT removed by SATA END_OF_CMD: it may overtake ADMA
++	struct ata_port *dma_owner;
 +	struct dma_chan *chan;
 +#ifdef SATA_USE_NEW_ADMA_DRIVER
 +	struct dma_async_tx_descriptor *desc;
@@ -12274,6 +12288,7 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +static void ox810se_sata_port_stop(struct ata_port *ap);
 +static void ox810se_sata_host_stop(struct ata_host *host);
 +static void ox810se_sata_post_internal_cmd(struct ata_queued_cmd *qc);
++static void ox810se_sata_hotplug_poll(struct work_struct *work);
 +static void ox810se_sata_error_handler(struct ata_port *ap);
 +static void ox810se_sata_core_reset(void);
 +static int ox810se_sata_softreset(struct ata_link *link, unsigned int *class, unsigned long deadline);
@@ -12365,7 +12380,6 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +/**
 + * Delay helper
 + */
-+
 +static inline void ox810se_sata_wait_ms(struct ata_port *const ap, const unsigned ms)
 +{
 +	if (in_atomic())
@@ -12378,37 +12392,45 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	}
 +}
 +
++static inline u32 ox810se_sata_ports_mask(u32 per_port)
++{
++	const int n = NULLPTR(sata_priv->host)
++		? SATA_OXNAS_MAX_PORTS : sata_priv->host->n_ports;
++	u32 m = 0;
++	int i;
++
++	for (i = 0; i < n; i++)
++		m |= per_port << i;
++	return m;
++}
++
 +/**
 + *
 + */
 +static inline int ox810se_sata_port_no(const struct ata_port *const ap)
 +{
-+	if (unlikely(NULLPTR(ap)))
-+		return 0;
-+
-+	return sata_priv->host->ports[0] == ap ? 0 : 1;
++	return NULLPTR(ap) ? 0 : ap->port_no;
 +}
-+static inline int ox810se_sata_other_port_no(const struct ata_port *const ap)
-+{
-+	if (unlikely(NULLPTR(ap)))
-+		return 1;
 +
-+	return sata_priv->host->ports[0] == ap ? 1 : 0;
++static inline int ox810se_sata_next_port_no(const struct ata_port *const ap)
++{
++	if (likely(!NULLPTR(ap))) {
++		int n = ox810se_sata_port_no(ap) + 1;
++		return (n < sata_priv->host->n_ports) ? n : 0;
++	}
++	return ox810se_sata_port_no(NULL);
 +}
 +
 +/**
 + *
 + */
-+static inline struct ata_port *ox810se_sata_other_ap(const struct ata_port *const ap)
++static inline struct ata_port *ox810se_sata_next_ap(const struct ata_port *const ap)
 +{
 +	if (likely(!NULLPTR(ap))) {
-+		const int port_no = (sata_priv->host->n_ports > 1)
-+			? ox810se_sata_other_port_no(ap) : 0;
-+
-+		return sata_priv->host->ports[port_no];
++		int n = ox810se_sata_next_port_no(ap);
++		return sata_priv->host->ports[n];
 +	}
-+
-+	return NULL;
++	return sata_priv->host->ports[ox810se_sata_port_no(NULL)];
 +}
 +
 +/**
@@ -12521,8 +12543,9 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	// poll for the block to leave reset instead of sleeping:
 +	// the PHY un-resets in a handful of AHB clocks
 +	{
++		u32 idle_mask = ox810se_sata_ports_mask(CORE_PORT0_IDLE);
 +		u32 lim = 1000;
-+		while (ox810se_sata_iocore_read(IDLE_STATUS) & CORE_IDLE && --lim)
++		while (ox810se_sata_iocore_read(IDLE_STATUS) & idle_mask && --lim)
 +			udelay(10);
 +	}
 +
@@ -12574,6 +12597,14 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	ox810se_sata_iocore_andor(DEVICE_CONTROL, ~0UL, mask);
 +	ox810se_sata_wait_ms(NULL, 1);
 +	ox810se_sata_iocore_andor(DEVICE_CONTROL, ~mask, 0);
++
++	{
++		struct ata_port *owner = READ_ONCE(sata_priv->dma_owner);
++
++		if (!NULLPTR(owner))
++			printkw("aborting ADMA owned by ata%u\n", owner->print_id);
++		WRITE_ONCE(sata_priv->dma_owner, NULL);
++	}
 +
 +	if (!NULLPTR(sata_priv->chan)) {
 +#ifdef SATA_USE_NEW_ADMA_DRIVER
@@ -12685,11 +12716,12 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +
 +	if (likely(!sata_priv->hw_raid_active)) {
 +		// set normal interrupt scheme
-+		ox810se_sata_iocore_andor(CORE_INT_ENABLE, 0, COREINT_NORMAL_USED);
++		ox810se_sata_iocore_andor(CORE_INT_ENABLE, 0, ox810se_sata_ports_mask(COREINT_PORT0));
 +	}
 +	else {
 +		// set interrupt mode for raid controller interrupts only
-+		ox810se_sata_iocore_andor(CORE_INT_ENABLE, 0, COREINT_RAID_USED);
++		ox810se_sata_iocore_andor(CORE_INT_ENABLE, 0,
++			ox810se_sata_ports_mask(COREINT_PORT0) | COREINT_RAID);
 +	}
 +
 +	// enable End of command interrupt
@@ -12735,12 +12767,15 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +		sata_priv->chan = oxnas_dma_request_chan(
 +			&sata_priv->pdev->dev,
 +			&oxnas_sata_dma_settings);
-+		if (oxnas_sata_dma_settings.max_sg_entries_ < sata_priv->sht.sg_tablesize)
-+			sata_priv->sht.sg_tablesize = oxnas_sata_dma_settings.max_sg_entries_;
-+		printki("using maximum of %u descriptors on DMA channel %u\n",
-+			sata_priv->sht.sg_tablesize, sata_priv->chan->chan_id);
-+		if (NULLPTR(sata_priv->chan))
++		if (NULLPTR(sata_priv->chan)) {
 +			sata_priv->chan = ERR_PTR(-EPROBE_DEFER);
++		}
++		else {
++			if (oxnas_sata_dma_settings.max_sg_entries_ < sata_priv->sht.sg_tablesize)
++				sata_priv->sht.sg_tablesize = oxnas_sata_dma_settings.max_sg_entries_;
++			printki("using maximum of %u descriptors on DMA channel %u\n",
++				sata_priv->sht.sg_tablesize, sata_priv->chan->chan_id);
++		}
 +#endif
 +	}
 +	if (NULLPTR(sata_priv->chan)) {
@@ -12795,29 +12830,29 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +//	ox810se_sata_iocore_andor(IDLE_STATUS, 0, 0);
 +
 +	if (NULLPTR(ap))
-+		return (~ox810se_sata_iocore_read(IDLE_STATUS)) & CORE_IDLE;
++		return (~ox810se_sata_iocore_read(IDLE_STATUS)) & ox810se_sata_ports_mask(CORE_PORT0_IDLE);
 +	return (~ox810se_sata_iocore_read(IDLE_STATUS))
 +		& (CORE_PORT0_IDLE << ox810se_sata_port_no(ap));
 +}
 +
 +static inline bool ox810se_sata_port_ready_check(struct ata_queued_cmd *const qc)
 +{
-+	bool ready = false;
++	struct ata_port *owner;
 +
-+///	if (ox810se_sata_core_busy_check(qc->ap) || (ox810se_sata_dma_busy_check(qc->ap)/* && ox810se_sata_qc_is_dma(qc)*/))
-+///		return ATA_DEFER_PORT;
-+	if (!ox810se_sata_core_busy_check(qc->ap)) {
-+		if (NULLPTR(sata_priv->active_ap) || (qc->ap == sata_priv->active_ap)) {
-+			if (!ox810se_sata_dma_busy_check(qc->ap))
-+				ready = true;
-+		}
-+		else {
-+			if (!(ox810se_sata_dma_busy_check(qc->ap) & (ox810se_sata_dma_busy_check(sata_priv->active_ap))))
-+				ready = true;
-+		}
++	if (ox810se_sata_core_busy_check(qc->ap))
++		return false;
++
++	// Single channel for all ports: an incomplete DMA operation
++	// initiated by another entity results in an unconditional defer
++	owner = READ_ONCE(sata_priv->dma_owner);
++	if (!NULLPTR(owner) && owner != qc->ap
++		&& ox810se_sata_qc_is_dma(qc) && !NULLPTR(qc->sg))
++	{
++		return false;
 +	}
 +
-+	return ready;
++	// If the channel is free or ours, then only wait for our own DMA
++	return !ox810se_sata_dma_busy_check(qc->ap);
 +}
 +
 +/**
@@ -13146,6 +13181,30 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +}
 +
 +/**
++ * Ports mask without link
++ */
++static u32 ox810se_sata_ports_missing(struct ata_port *ap, bool raid)
++{
++	const int self = ox810se_sata_port_no(ap);
++	u32 missing = 0;
++	int i;
++
++	if (!ox810se_sata_check_link(ap))
++		missing |= 1UL << self;
++
++	if (raid && sata_priv->host->n_ports > 1) {
++		for (i = 0; i < sata_priv->host->n_ports; i++) {
++			if (i == self)
++				continue;
++			if (!ox810se_sata_check_link(sata_priv->host->ports[i]))
++				missing |= 1UL << i;
++		}
++	}
++
++	return missing;
++}
++
++/**
 + * Reads the Status ATA shadow register from hardware. Due to a fault with PIO
 + * transfers, it it sometimes necessary to mask out the DRQ bit
 + * @param ap hardware with the registers in
@@ -13154,15 +13213,19 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +static u8 ox810se_sata_check_status(struct ata_port *ap)
 +{
 +	u8 status = ox810se_sata_ioportraid_read(ap, ORB2) >> 24;
-+
-+	// check for the drive going missing indicated by SCR status bits 0-3 = 0
-+	u32 reg = ox810se_sata_check_link(ap);
-+
-+	if (sata_priv->hw_raid_active)
-+		reg |= ox810se_sata_check_link(ox810se_sata_other_ap(ap));
-+
-+	if (!reg)
-+		status |= ATA_DF | ATA_ERR;
++//	u32 reg;
++//
++//	if (sata_priv->hw_raid_active && sata_priv->host->n_ports > 1)
++//		reg = (ox810se_sata_ports_missing(ap, true) != ox810se_sata_ports_mask(1));
++//	else
++//		reg = ox810se_sata_check_link(ap);
++//
++//	if (!reg)
++//		status |= ATA_DF | ATA_ERR;
++	// SCR_STATUS via bridge (bug 6828 workaround) - ~50 µs.
++	// Don't do this on the hot path qc_complete(): if the command
++	// ended with END_OF_CMD, the disk is apparently in place. Check
++	// the link remains in the ISR (hotplug) and in the error_handler
 +
 +	return status;
 +}
@@ -13221,6 +13284,11 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	sata_priv->pdev = pdev;
 +
 +	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++    if (!res) {
++		printke("no SATA data window resource\n");
++		rc = -ENXIO;
++		goto error_exit_with_cleanup;
++    }
 +	sata_priv->data_phys = res->start;
 +
 +	// Port operations for the ox810se ports
@@ -13388,7 +13456,22 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	}
 +
 +	ox810se_sata_led_init();
-+	sata_priv->active_ap = NULL;
++
++	if (hotplug_poll && !NULLPTR(sata_priv->host)) {
++		int p;
++
++		// Remember initial state of the links so that the very first poll
++		// does not mistake the presence of disks at startup for a hot-plug event
++		for (p = 0; p < sata_priv->host->n_ports; p++) {
++			u32 ss = ox810se_sata_scr_read_port(sata_priv->host->ports[p], SCR_STATUS);
++			sata_priv->port_present[p] = (ss & 0x1) != 0;
++		}
++		sata_priv->hotplug_poll_active = true;
++		INIT_DELAYED_WORK(&sata_priv->hotplug_work, ox810se_sata_hotplug_poll);
++		schedule_delayed_work(&sata_priv->hotplug_work, msecs_to_jiffies(HOTPLUG_POLL_MS));
++	}
++
++	WRITE_ONCE(sata_priv->active_ap, NULL);
 +	return 0;
 +
 +error_exit_with_cleanup:
@@ -13420,6 +13503,11 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +{
 +	struct ata_host *host = dev_get_drvdata(&pdev->dev);
 +	int i;
++
++	if (sata_priv && sata_priv->hotplug_poll_active) {
++		sata_priv->hotplug_poll_active = false;
++		cancel_delayed_work_sync(&sata_priv->hotplug_work);
++	}
 +
 +	for (i = 0; i < host->n_ports; i++)
 +		scsi_remove_host(host->ports[i]->scsi_host);
@@ -13638,6 +13726,8 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	struct ata_port *const ap = arg;
 +
 +	ox810se_sata_ioportraid_andor(ap, INT_DISABLE, 0, INT_END_OF_CMD);
++	if (READ_ONCE(sata_priv->dma_owner) == ap)
++		WRITE_ONCE(sata_priv->dma_owner, NULL);
 +	ox810se_sata_qc_complete(ap);
 +
 +///#ifdef SATA_USE_NEW_ADMA_DRIVER
@@ -13678,7 +13768,6 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +{
 +	struct ata_port *ap = qc->ap;
 +	bool raid_reg = false;  // default to no raid
-+	bool port_fail, other_port_fail = false;
 +	u32 tries;
 +
 +	VPRINTKI("ata%u: tag#%u\n", ap->print_id, qc->tag);
@@ -13690,13 +13779,23 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	if (ata_tag_internal(qc->tag)) {
 +		tries = SATA_OXNAS_INTERNAL_CMD_IDLE_WAIT_TRIES;
 +		do {
-+			if (ox810se_sata_port_ready_check(qc))
++			if (!ox810se_sata_port_ready_check(qc)) {
++				struct ata_port *owner = READ_ONCE(sata_priv->dma_owner);
++
++				if (!NULLPTR(owner) && owner != ap
++					&& !ox810se_sata_core_busy_check(ap))
++				{
++					ox810se_sata_wait_ms(ap, 1);
++					continue;
++				}
++			}
++			else
 +				break;
 +			ox810se_sata_cleanup(ap);
 +		} while (--tries > 0);
 +	}
 +
-+	sata_priv->active_ap = ap;
++	WRITE_ONCE(sata_priv->active_ap, ap);
 +
 +	// get raid settings from the bio if they exist
 +	if (qc->scsicmd && scsi_cmd_to_rq(qc->scsicmd) && scsi_cmd_to_rq(qc->scsicmd)->bio) {
@@ -13713,16 +13812,10 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +
 +	tries = SATA_OXNAS_PORT_FAIL_TRIES;
 +	while (1) {
-+		// check for failed ports prior to issuing raid-ed commands
-+		port_fail = ox810se_sata_check_link(ap) ? false : true;
-+		other_port_fail = false;
-+		if (sata_priv->hw_raid_active)
-+			other_port_fail = !ox810se_sata_check_link(ox810se_sata_other_ap(ap));
++		u32 missing = ox810se_sata_ports_missing(ap, sata_priv->hw_raid_active);
 +
-+		ox810se_sata_accumulated_RAID_faults |= port_fail ? 1UL << ox810se_sata_port_no(ap) : 0;
-+		ox810se_sata_accumulated_RAID_faults |= other_port_fail ? 1UL << ox810se_sata_other_port_no(ap) : 0;
-+
-+		if (!port_fail && !other_port_fail)
++		ox810se_sata_accumulated_RAID_faults |= missing;
++		if (!missing)
 +			break;
 +
 +		if (--tries == 0)
@@ -13734,7 +13827,10 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	}
 +
 +	// clear errors
-+	ox810se_sata_errors_clear(ap);
++//	ox810se_sata_errors_clear(ap);
++	// Errors are cleared in the ISR (by INT_ERROR/INT_LINK_SERROR)
++	// and in cleanup() during recovery. On the hot path 4 MMIO records
++	// (reg_access, cs_error, sctl_error, phy_error) - extra
 +
 +	if (sata_priv->hw_raid_active) {
 +		// at the moment we only do raid-1
@@ -13763,21 +13859,26 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +{
 +	struct ata_port *ap = NULLPTR(qc) ? NULL : qc->ap;
 +
-+	if (!ox810se_sata_core_idle_wait(ap)) {
-+		ata_port_warn(ap, "issuing qc while core still not idle\n");
-+	}
++//	if (!ox810se_sata_core_idle_wait(ap)) {
++//		ata_port_warn(ap, "issuing qc while core still not idle\n");
++//	}
++	// qc_defer() already returned ATA_DEFER_PORT if core_busy_check() or
++	// dma_busy_check(), recheck here is an extra reading of IDLE_STATUS
 +
 +	ox810se_sata_tf_load(ap, &qc->tf);
 +
 +	if (!NULLPTR(sata_priv->chan)) {
 +		if (ox810se_sata_qc_is_dma(qc) && !NULLPTR(qc->sg)) {
++#ifdef SATA_USE_NEW_ADMA_DRIVER
++			struct dma_slave_config sconf;
++#else
++			int rc;
++#endif
 +			if (ox810se_sata_dma_busy_check(qc->ap)) {
 +				ata_port_warn(ap, "starting DMA transfer while still active, aborting\n");
 +				ox810se_sata_dma_abort();
 +			}
 +#ifdef SATA_USE_NEW_ADMA_DRIVER
-+			struct dma_slave_config sconf;
-+
 +			if (qc->dma_dir == DMA_FROM_DEVICE) {
 +				sconf.src_addr = sata_priv->data_phys;
 +				sconf.direction = DMA_DEV_TO_MEM;
@@ -13798,17 +13899,12 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +				sata_priv->desc->callback_param = ap;
 +				dmaengine_submit(sata_priv->desc);
 +			}
++			WRITE_ONCE(sata_priv->dma_owner, ap);
 +			dma_async_issue_pending(sata_priv->chan);
 +		}
-+///		else {
-+///			if (!NULLPTR(sata_priv->desc)) {
-+///				sata_priv->desc->callback = NULL;
-+///				sata_priv->desc = NULL;
-+///			}
-+///		}
 +#else
 +			oxnas_dma_set_callback(sata_priv->chan, ox810se_sata_dma_callback, ap);
-+			oxnas_dma_device_set_sg(
++			rc = oxnas_dma_device_set_sg(
 +				sata_priv->chan,
 +				qc->dma_dir,
 +				qc->sg,
@@ -13816,10 +13912,16 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +				&oxnas_sata_dma_settings,
 +				OXNAS_DMA_MODE_INC,
 +				qc->nbytes);
++			if (unlikely(rc)) {
++				oxnas_dma_set_callback(sata_priv->chan, NULL, NULL);
++				ata_port_err(ap, "ADMA SG setup failed (%d): nbytes=%u n_elem=%u\n",
++					rc, qc->nbytes, qc->n_elem);
++				qc->err_mask |= AC_ERR_HOST_BUS;
++				return AC_ERR_HOST_BUS;
++			}
++			WRITE_ONCE(sata_priv->dma_owner, ap);
 +			oxnas_dma_start(sata_priv->chan);
 +		}
-+///		else
-+///			oxnas_dma_set_callback(sata_priv->chan, NULL, NULL);
 +#endif
 +	}
 +
@@ -13842,21 +13944,49 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	ox810se_sata_tf_read(qc->ap, &qc->result_tf);
 +}
 +
++#ifdef SATA_OXNAS_BUG6320_CHECK
++
++// Ref. bug 6320 in core 934 (from stock Ox820): during a read operation,
++// the multiplexer occasionally repeats the penultimate 8 bytes. This is
++// indicated by the quadword counter for a completed read not being
++// a multiple of 512 bytes—specifically, there is a remainder of exactly
++// 2 quadwords. This code performs diagnostics only
++static void ox810se_sata_bug6320_check(struct ata_port *ap)
++{
++	const int pn = ox810se_sata_port_no(ap);
++	u32 dbg = ox810se_sata_iocore_read(DM_DBG1);
++	u32 quads, rem;
++
++	// The bug only appears on reads: the direction bit is cleared
++	if (dbg & (CORE_PORT0_DATA_DIR << pn))
++		return;
++
++	quads = ox810se_sata_iocore_read(pn ? DATACOUNT_PORT1 : DATACOUNT_PORT0);
++	rem = quads & 0x7f; // 512 bytes
++	if (!rem)
++		return;
++	if (rem == 2)
++		ata_port_warn(ap,
++			"bug6320? read xfer %u quads (rem 2) - repeated 8 bytes suspected\n",
++			quads);
++	else
++		ata_port_dbg(ap, "odd read xfer %u quads (rem %u)\n", quads, rem);
++}
++
++#endif // SATA_OXNAS_BUG6320_CHECK
++
 +/**
 + * irq_handler is the interrupt handling routine registered with the system,
 + * by libata.
 + */
 +static irqreturn_t ox810se_sata_irq_handler(int irq, void *dev_instance)
 +{
-+	int i = SATA_OXNAS_MAX_PORTS;
 +	irqreturn_t ret = IRQ_NONE;
-+	struct ata_port *ap = sata_priv->active_ap;
++	struct ata_port *ap = READ_ONCE(sata_priv->active_ap);
++	int n = ((struct ata_host *)dev_instance)->n_ports;
 +
-+	if (unlikely(NULLPTR(ap))) {
-+		ap = ((struct ata_host *)dev_instance)->ports[0];
-+		if (NULLPTR(ap) && (SATA_OXNAS_MAX_PORTS > 1))
-+			ap = ((struct ata_host *)dev_instance)->ports[1];
-+	}
++	if (NULLPTR(ap))
++		ap = ox810se_sata_next_ap(NULL);
 +
 +	do {
 +		if (likely(!NULLPTR(ap))) {
@@ -13867,8 +13997,12 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +///			ox810se_sata_ioportraid_andor(ap, INT_DISABLE, 0, int_status);
 +
 +			if (likely(int_status & INT_USED)) {
-+				if (likely((int_status & INT_END_OF_CMD) && !ox810se_sata_dma_busy_check(ap)))
++				if (likely((int_status & INT_END_OF_CMD) && READ_ONCE(sata_priv->dma_owner) != ap)) {
++#ifdef SATA_OXNAS_BUG6320_CHECK
++					ox810se_sata_bug6320_check(ap);
++#endif
 +					ox810se_sata_qc_complete(ap);
++				}
 +				else {
 +					if (int_status & (INT_ERROR | INT_LINK_SERROR | INT_LINK_IRQ)) {
 +						u32 serror = ox810se_sata_scr_read_port(ap, SCR_ERROR);
@@ -13894,8 +14028,8 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +				ret = IRQ_HANDLED;
 +			}
 +		}
-+		ap = ox810se_sata_other_ap(ap);
-+	} while (--i > 0);
++		ap = ox810se_sata_next_ap(ap);
++	} while (--n > 0);
 +
 +	if (unlikely(irq != SATA_INTERRUPT)) {
 +		printki(DRIVER_NAME ": non-standard spurious SATA irq#%d\n", irq);
@@ -13920,7 +14054,7 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +//		return -ENOMEM;
 +	ox810se_sata_port_priv_t *pd = &sata_priv->ports_priv[ap->port_no];
 +
-+	sata_priv->active_ap = ap;
++	WRITE_ONCE(sata_priv->active_ap, ap);
 +	ap->private_data = pd;
 +	ap->print_id = ap->port_no + 1;
 +	pd->port = ap;
@@ -13930,7 +14064,7 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	// core not responding when issuing first queued command
 +	ox810se_sata_cleanup(ap);
 +	if (ox810se_sata_core_busy_check(ap)) {
-+		// core not ready, reset it (with both ports)
++		// Core not ready, reset it (with both ports)
 +		ox810se_sata_core_reset();
 +	}
 +
@@ -13947,8 +14081,13 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +//	ox810se_sata_qc_complete(ap);
 +	ox810se_sata_cleanup(ap);
 +	ox810se_sata_irq_off(ap);
-+	if (sata_priv->active_ap == ap)
-+		sata_priv->active_ap = ox810se_sata_other_ap(ap);
++	if (READ_ONCE(sata_priv->dma_owner) == ap)
++		WRITE_ONCE(sata_priv->dma_owner, NULL);
++
++	// The "next" port is either the same (N=1) or one that has also been stopped. 
++	// The ISR itself will start from `ports[0]` and traverse the entire ring
++	if (READ_ONCE(sata_priv->active_ap) == ap)
++		WRITE_ONCE(sata_priv->active_ap, NULL);
 +	ata_port_info(ap, "port stopped\n");
 +}
 +
@@ -13958,6 +14097,49 @@ diff -ruN a/drivers/ata/sata_ox810se.c b/drivers/ata/sata_ox810se.c
 +	ox810se_sata_core_reset();
 +}
 +
++static void ox810se_sata_hotplug_poll(struct work_struct *work)
++{
++	struct ox810se_sata_host_priv *hp =
++		container_of(to_delayed_work(work),
++			     struct ox810se_sata_host_priv, hotplug_work);
++	struct ata_host *host = hp->host;
++	int i;
++
++	if (!hotplug_poll || !host)
++		goto out;
++
++	for (i = 0; i < host->n_ports; i++) {
++		struct ata_port *ap = host->ports[i];
++		u32 sstatus;
++		bool present;
++
++		if (!ap || !ap->private_data)
++			continue;
++		// do not touch port already processing EH
++		if (ap->pflags & (ATA_PFLAG_FROZEN | ATA_PFLAG_EH_IN_PROGRESS))
++			continue;
++
++		sstatus = ox810se_sata_scr_read_port(ap, SCR_STATUS);
++		present = (sstatus & 0x1) != 0;		/* DET: устройство есть */
++
++		if (present && ap->link.device[0].class != ATA_DEV_NONE &&
++		    ap->link.device[0].class != ATA_DEV_UNKNOWN) {
++			hp->port_present[i] = true;
++			continue;
++		}
++
++		if (present != hp->port_present[i]) {
++			hp->port_present[i] = present;
++			ata_port_info(ap, "hot-plug: link %s (SStatus=%08x)\n",
++				present ? "up" : "down", sstatus);
++			ata_ehi_hotplugged(&ap->link.eh_info);
++			ata_port_freeze(ap);
++		}
++	}
++out:
++	if (hotplug_poll && hp->hotplug_poll_active)
++		schedule_delayed_work(&hp->hotplug_work, msecs_to_jiffies(HOTPLUG_POLL_MS));
++}
 +
 +static void ox810se_sata_error_handler(struct ata_port *ap)
 +{
@@ -14251,8 +14433,8 @@ diff -ruN a/drivers/dma/Makefile b/drivers/dma/Makefile
  obj-$(CONFIG_PLX_DMA) += plx_dma.o
 diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 --- a/drivers/dma/oxnas_adma.c	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/dma/oxnas_adma.c	2026-12-07 23:07:53.000000000 +0300
-@@ -0,0 +1,1984 @@
++++ b/drivers/dma/oxnas_adma.c	2026-12-11 00:59:44.000000000 +0300
+@@ -0,0 +1,1982 @@
 +/**************************************************************************
 + *
 + *  Copyright (C) 2008 Oxford Semiconductor Ltd
@@ -14524,6 +14706,8 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +
 +static void oxnas_adma_start_next(oxnas_adma_channel_t *channel);
 +static void oxnas_adma_tx_work(struct work_struct *work);
++static void oxnas_adma_tx_finish(oxnas_adma_tx_t *tx);
++static int oxnas_adma_terminate_all(struct dma_chan *chan);
 +
 +
 +u64 oxnas_dma_mask = OXNAS_MAX_DMA_ADDRESS;
@@ -14667,78 +14851,6 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +	return atomic_read(&channel->active_count_) != 0;
 +}
 +
-+static void oxnas_dma_unmap_sata_sg(struct device *dev, struct scatterlist *sg, int nents,
-+		enum dma_data_direction dir, unsigned long attrs)
-+{
-+	oxnas_adma_channel_t *channel = dev->platform_data;
-+	const struct dma_map_ops *ops = get_dma_ops(dev);
-+	struct scatterlist *s;
-+	int i;
-+
-+	if (nents == 1)
-+		ops->unmap_page(dev, sg_dma_address(sg), sg_dma_len(sg), dir, attrs);
-+	else {
-+		oxnas_dma_sg_entry_t *sg_entry = channel->sg_entries_;
-+		for_each_sg(sg, s, nents, i) {
-+			ops->unmap_page(dev, sg_entry->addr_, sg_dma_len(s), dir, attrs);
-+			sg_entry++;
-+		}
-+	}
-+}
-+
-+static int oxnas_dma_map_sata_sg(struct device *dev, struct scatterlist *sg, int nents,
-+		enum dma_data_direction dir, unsigned long attrs)
-+{
-+	oxnas_adma_channel_t *channel = dev->platform_data;
-+	const struct dma_map_ops *ops = get_dma_ops(dev);
-+	struct scatterlist *s;
-+	int i;
-+
-+	if (nents == 1) {
-+		sg->dma_address = ops->map_page(dev, sg_page(sg), sg->offset,
-+						sg->length, dir, attrs);
-+		if (dma_mapping_error(dev, sg->dma_address))
-+			return -EIO;
-+	}
-+	else {
-+		oxnas_dma_sg_entry_t *sg_entry = channel->sg_entries_, *previous_entry;
-+
-+		for_each_sg(sg, s, nents, i) {
-+			dma_addr_t p_addr = ops->map_page(dev, sg_page(s), s->offset,
-+							s->length, dir, attrs);
-+			if (dma_mapping_error(dev, p_addr)) {
-+				int j;
-+				sg_entry = channel->sg_entries_;
-+				for_each_sg(sg, s, i, j) {
-+					ops->unmap_page(dev, sg_entry->addr_, sg_dma_len(s), dir, attrs);
-+					sg_entry++;
-+				}
-+				adma_err("error mapping SG list on channel %u for SATA\n",
-+					channel->common.chan_id);
-+				return -EIO;
-+			}
-+			// Fill in the SG list entry with start address, ensuring only valid
-+			// address bits are used, preserving the checksum enabling flag
-+			sg_entry->addr_ = p_addr/* & OXNAS_DMA_ADR_MASK*/;
-+			// Fill in the length, checking that it does not exceed the hardware
-+			// allowed maximum
-+			sg_entry->length_ = s->length;
-+			if (unlikely(sg_entry->length_ > OXNAS_DMA_MAX_TRANSFER_LENGTH)) {
-+				adma_warn("source entry too long, zeroing\n");
-+				sg_entry->length_ = 0;
-+			}
-+			// Get pointer to next available SG entry
-+			previous_entry = sg_entry;
-+			sg_entry++;
-+			// Link the previous SG list entry forward to this one
-+			previous_entry->p_next_ = adma_virt_to_phys(sg_entry);
-+		}
-+		previous_entry->p_next_ = 0;
-+	}
-+
-+	return nents;
-+}
-+
 +/* Optionally blocking acquisition of a DMA channel
 + * May be invoked either at task or softirq level
 + */
@@ -14797,8 +14909,17 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 + */
 +static inline void oxnas_dma_free(oxnas_adma_channel_t *const channel)
 +{
++	unsigned long flags;
++
 +	if (oxnas_dma_busy_check(channel))
 +		adma_warn("freeing channel %u while active\n", channel->common.chan_id);
++
++	// The callback belongs to the channel owner, not the channel
++	spin_lock_irqsave(&adma_priv->spinlock_, flags);
++	channel->callback_ = NULL;
++	channel->callback_param_ = NULL;
++	channel->error_code_ = 0;
++	spin_unlock_irqrestore(&adma_priv->spinlock_, flags);
 +
 +	// Serialise while manipulating free list
 +	spin_lock_bh(&adma_priv->channel_alloc_spinlock_);
@@ -15353,6 +15474,16 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +
 +	// Get reference to this channel's top level SG DMA descriptor structure
 +	oxnas_dma_sg_info_t *sg_info = channel->sg_info_;
++	oxnas_dma_sg_entry_t *const sg_end
++		= channel->sg_entries_ + adma_priv->sg_entries_per_channel;
++
++	if (unlikely(!channel->sg_entries_) ||
++	    unlikely(src_sg_count + dst_sg_count > adma_priv->sg_entries_per_channel)) {
++		adma_err("channel %u: SG list %u+%u exceeds %u entries\n",
++			channel->common.chan_id, src_sg_count, dst_sg_count,
++			adma_priv->sg_entries_per_channel);
++		goto set_sg_common_fail;
++	}
 +
 +	previous_entry = NULL;
 +	sg_entry = channel->sg_entries_;
@@ -15360,7 +15491,7 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +	sg_info->p_srcEntries_ = adma_virt_to_phys(sg_entry);
 +
 +	for (i = 0; i < src_sg_count; i++) {
-+		if (unlikely(!sg_entry))
++		if (unlikely(sg_entry >= sg_end))
 +			goto set_sg_common_fail;
 +
 +		// Fill in the SG list entry with start address, ensuring only valid
@@ -15371,8 +15502,9 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +		// allowed maximum
 +		sg_entry->length_ = src_sg[i].length;
 +		if (unlikely(sg_entry->length_ > OXNAS_DMA_MAX_TRANSFER_LENGTH)) {
-+			adma_warn("source entry too long, zeroing\n");
-+			sg_entry->length_ = 0;
++			adma_warn("source entry too long (%u), rejecting\n",
++				sg_entry->length_);
++			goto set_sg_common_fail;
 +		}
 +
 +		// Get pointer to next available SG entry
@@ -15393,7 +15525,7 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +	sg_info->p_dstEntries_ = adma_virt_to_phys(sg_entry);
 +
 +	for (i = 0; i < dst_sg_count; i++) {
-+		if (unlikely(!sg_entry))
++		if (unlikely(sg_entry >= sg_end))
 +			goto set_sg_common_fail;
 +
 +		// Fill in the SG list entry with start address, ensuring address
@@ -15404,8 +15536,9 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +		// allowed maximum
 +		sg_entry->length_ = dst_sg[i].length;
 +		if (unlikely(sg_entry->length_ > OXNAS_DMA_MAX_TRANSFER_LENGTH)) {
-+			adma_warn("destination entry too long, zeroing\n");
-+			sg_entry->length_ = 0;
++			adma_warn("destination entry too long (%u), rejecting\n",
++				sg_entry->length_);
++			goto set_sg_common_fail;
 +		}
 +
 +		// Get pointer to next available SG entry
@@ -15629,6 +15762,15 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +	oxnas_dma_iochannel_andor(channel_number, DMA_CTRL_STATUS, ~DMA_CTRL_STATUS_RESET, 0);
 +	spin_unlock(&adma_priv->spinlock_);
 +
++	// Resetting the channel does NOT clear an already pending IRQ,
++	// nor does it return the SG controller to the IDLE state: without this,
++	// a "late" ISR would end up completing the next (unrelated) transaction
++	// on that channel
++	oxnas_dma_iosgchannel_andor(channel_number, DMA_SG_RESETS, 0,
++		1UL << DMA_SG_RESETS_CONTROL_BIT);
++	oxnas_dma_iosgchannel_andor(channel_number, DMA_SG_STATUS, 0, 1);
++	oxnas_dma_iochannel_andor(channel_number, DMA_INTR_CLEAR_REG, 0, 0);
++
 +	if (channel->sg_info_->p_srcEntries_) {
 +		// Zeroise SG DMA descriptor info
 +		channel->sg_info_->p_srcEntries_ = 0;
@@ -15637,6 +15779,26 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +
 +	// Transfer has failed so no interrupts counted and channel now inactive
 +	atomic_set(&channel->active_count_, 0);
++
++	// Retrieve the dmaengine descriptor that might have been in flight. 
++	// Do NOT invoke the client's callback — this is about terminate_async()
++	{
++		oxnas_adma_tx_t *tx;
++		unsigned long flags;
++
++		spin_lock_irqsave(&adma_priv->spinlock_, flags);
++		tx = channel->active_tx;
++		channel->active_tx = NULL;
++		if (tx)
++			dma_cookie_complete(&tx->txd);
++		spin_unlock_irqrestore(&adma_priv->spinlock_, flags);
++
++		if (tx) {
++			if (unlikely(tx->sync))
++				complete(tx->sync_done);
++			kfree(tx);
++		}
++	}
 +}
 +
 +void oxnas_dma_start(struct dma_chan *const chan)
@@ -15689,8 +15851,8 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +
 +	list_for_each_entry_safe(chan, ch, &adma_priv->common.channels, device_node) {
 +		list_del(&chan->device_node);
-+		/* channels_[] is interior storage of adma_priv, NOT kmalloc'd;
-+		 * the old kfree(chan) here freed an interior pointer */
++		// channels_[] is interior storage of adma_priv, NOT kmalloc'd;
++		// the old kfree(chan) here freed an interior pointer
 +	}
 +}
 +
@@ -15728,18 +15890,10 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +
 +static void oxnas_adma_free_chan_resources(struct dma_chan *chan)
 +{
-+	oxnas_adma_channel_t *channel =
-+		container_of(chan, oxnas_adma_channel_t, common);
-+	oxnas_adma_tx_t *tx, *tmp;
-+	unsigned long flags;
++	oxnas_adma_channel_t *channel
++		= container_of(chan, oxnas_adma_channel_t, common);
 +
-+	/* Flush any descriptors still queued on this channel */
-+	spin_lock_irqsave(&adma_priv->spinlock_, flags);
-+	list_for_each_entry_safe(tx, tmp, &channel->queue, node) {
-+		list_del(&tx->node);
-+		kfree(tx);
-+	}
-+	spin_unlock_irqrestore(&adma_priv->spinlock_, flags);
++	oxnas_adma_terminate_all(chan);
 +
 +	oxnas_dma_free(channel);
 +}
@@ -15896,6 +16050,31 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +		spin_unlock_irqrestore(&adma_priv->spinlock_, flags);
 +		oxnas_adma_tx_finish(tx);
 +	}
++}
++
++static int oxnas_adma_terminate_all(struct dma_chan *chan)
++{
++	oxnas_adma_channel_t *channel =
++		container_of(chan, oxnas_adma_channel_t, common);
++	oxnas_adma_tx_t *tx, *tmp;
++	unsigned long flags;
++	LIST_HEAD(head);
++
++	spin_lock_irqsave(&adma_priv->spinlock_, flags);
++	list_splice_tail_init(&channel->queue, &head);
++	spin_unlock_irqrestore(&adma_priv->spinlock_, flags);
++
++	/* stop h/w and active_tx */
++	oxnas_dma_abort(chan);
++
++	list_for_each_entry_safe(tx, tmp, &head, node) {
++		list_del(&tx->node);
++		dma_cookie_complete(&tx->txd);
++		if (unlikely(tx->sync))
++			complete(tx->sync_done);
++		kfree(tx);
++	}
++	return 0;
 +}
 +
 +/* DMAengine ops
@@ -16109,6 +16288,7 @@ diff -ruN a/drivers/dma/oxnas_adma.c b/drivers/dma/oxnas_adma.c
 +	dma_device->device_issue_pending = oxnas_adma_issue_pending;
 +	dma_device->device_prep_dma_memcpy = oxnas_adma_prep_dma_memcpy;
 +	dma_device->device_prep_dma_memset = oxnas_adma_prep_dma_memset;
++	dma_device->device_terminate_all = oxnas_adma_terminate_all;
 +
 +	ret = dma_async_device_register(dma_device);
 +	if (ret)
@@ -16470,8 +16650,8 @@ diff -ruN a/drivers/Makefile b/drivers/Makefile
  obj-y				+= video/
 diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-common.h b/drivers/net/ethernet/synopsys/gmac/gmac-common.h
 --- a/drivers/net/ethernet/synopsys/gmac/gmac-common.h	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac-common.h	2026-12-08 08:25:47.000000000 +0300
-@@ -0,0 +1,787 @@
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-common.h	2026-12-13 23:33:59.000000000 +0300
+@@ -0,0 +1,809 @@
 +/* gmac-common.h — единый ABI драйвера GMAC (ARM/Linux) и прошивки LEON (bare-metal).
 + * Порядок полей структур — часть ABI, менять только вместе с обеих сторон.
 + */
@@ -16513,11 +16693,21 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-common.h b/drivers/net/ether
 +#define ETH_FCS_LEN             4
 +#define ETH_DATA_LEN            1500
 +#define ETH_MIN_MTU             68
-+#define IPPROTO_TCP             6
-+#define IPPROTO_UDP             17
 +#define TCPOLEN_TSTAMP_ALIGNED  12
 +#define NET_IP_ALIGN            2
 +#define MAX_SKB_FRAGS           17
++
++#define IPPROTO_HOPOPTS         0
++#define IPPROTO_ICMP            1
++#define IPPROTO_TCP             6
++#define IPPROTO_UDP             17
++#define IPPROTO_ROUTING         43
++#define IPPROTO_FRAGMENT        44
++#define IPPROTO_ESP             50
++#define IPPROTO_AH              51
++#define IPPROTO_ICMPV6          58
++#define IPPROTO_NONE            59
++#define IPPROTO_DSTOPTS         60
 +
 +#define GMAC_IPV6_HLEN          40  // sizeof(struct ipv6hdr)
 +#define GMAC_TCP_HLEN_MIN       20  // sizeof(struct tcphdr)
@@ -16534,17 +16724,21 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-common.h b/drivers/net/ether
 +//    GMAC_MAX_DESC_MASK          = (1UL << GMAC_MAX_DESC_ORDER) - 1,
 +//    GMAC_MAX_DESC_LEN           = GMAC_MAX_DESC_MASK,
 +
++    GMAC_ICMP_HLEN              = 8,
 +    GMAC_TCP_HLEN_MAX           = 60,
 +    GMAC_IPV4_HLEN_MAX          = 60,
 +    GMAC_VLAN_TAGS_MAX          = 2,    // 802.1Q + 802.1ad
++    GMAC_IPV6_EXT_WALK_MAX      = 4,    // предел обхода цепочки, общий для обеих сторон
++	GMAC_IPV6_EXT_HLEN_MAX      = GMAC_IPV6_EXT_WALK_MAX * 8,
++	GMAC_IPV6_HLEN_MAX          = GMAC_IPV6_HLEN + GMAC_IPV6_EXT_HLEN_MAX,
 +    GMAC_L2_HLEN_MAX            = ETH_HLEN + GMAC_VLAN_TAGS_MAX * VLAN_HLEN,
-+    GMAC_L3_HLEN_MAX            = GMAC_IPV4_HLEN_MAX > GMAC_IPV6_HLEN
-+        ? GMAC_IPV4_HLEN_MAX : GMAC_IPV6_HLEN,
++    GMAC_L3_HLEN_MAX            = GMAC_IPV4_HLEN_MAX > GMAC_IPV6_HLEN_MAX
++        ? GMAC_IPV4_HLEN_MAX : GMAC_IPV6_HLEN_MAX,
 +    GMAC_L4_HLEN_MAX            = GMAC_TCP_HLEN_MAX,
 +    GMAC_HDR_BYTES_MAX          = GMAC_L2_HLEN_MAX + GMAC_L3_HLEN_MAX
-+        + GMAC_L4_HLEN_MAX, // 142
++        + GMAC_L4_HLEN_MAX,
 +
-+    GMAC_POOL_HDR_OFFS          = 4,    // next ptr offset in slot
++    GMAC_POOL_HDR_OFFS          = 4 + NET_IP_ALIGN, // next ptr offset in slot
 +    GMAC_POOL_ALIGN             = 32,   // L1 cache line on ARM and LEON2
 +    GMAC_POOL_SLOT_SIZE         = (GMAC_POOL_HDR_OFFS + GMAC_HDR_BYTES_MAX
 +        + GMAC_POOL_ALIGN - 1) & ~(GMAC_POOL_ALIGN - 1),
@@ -16568,6 +16762,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-common.h b/drivers/net/ether
 +    GMAC_FAULT_BAD_PARAMS_BIT   = 1,
 +    GMAC_FAULT_L4_FLAGS_BIT     = 2,
 +    GMAC_FAULT_HDR_OVERSIZE_BIT = 3,
++    GMAC_FAULT_IPV6_REFUSE_BIT  = 4,    // цепочка/кадр, которые COE не берёт
++    GMAC_FAULT_L3_MISMATCH_BIT  = 5,    // флаг IP6 расходится с версией в заголовке
 +};
 +
 +// Tx job queue
@@ -16577,6 +16773,12 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-common.h b/drivers/net/ether
 +    TX_JOB_FLAGS_ACCELERATE_BIT = 2,
 +    TX_JOB_FLAGS_L4_TCP_BIT     = 3,
 +    TX_JOB_FLAGS_L4_UDP_BIT     = 4,
++    TX_JOB_FLAGS_L4_ICMP_BIT    = 5,    // ICMPv4/ICMPv6: только сумма
++    TX_JOB_FLAGS_IP6_BIT        = 6,    // L3 = IPv6 (прошивка сверяет с заголовком)
++    TX_JOB_FLAGS_L4_MASK        = (1UL << TX_JOB_FLAGS_L4_TCP_BIT)
++        | (1UL << TX_JOB_FLAGS_L4_UDP_BIT)
++        | (1UL << TX_JOB_FLAGS_L4_ICMP_BIT),
++
 +    TX_JOB_BUSY_MASK            = (1UL << TX_JOB_FLAGS_OWN_BIT)
 +        | (1UL << TX_JOB_FLAGS_TAKEN_BIT),
 +
@@ -17259,9 +17461,9 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-common.h b/drivers/net/ether
 +
 +
 +#endif // GMAC_COMMON_H
-diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_desc.c b/drivers/net/ethernet/synopsys/gmac/gmac_desc.c
---- a/drivers/net/ethernet/synopsys/gmac/gmac_desc.c	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac_desc.c	2026-11-18 09:14:19.000000000 +0300
+diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-desc.c b/drivers/net/ethernet/synopsys/gmac/gmac-desc.c
+--- a/drivers/net/ethernet/synopsys/gmac/gmac-desc.c	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-desc.c	2026-12-13 17:40:56.000000000 +0300
 @@ -0,0 +1,99 @@
 +/*
 + * linux/arch/arm/mach-oxnas/gmac_desc.c
@@ -17287,7 +17489,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_desc.c b/drivers/net/etherne
 +#include <linux/delay.h>
 +
 +#include "gmac.h"
-+#include "gmac_desc.h"
++#include "gmac-desc.h"
 +
 +
 +void init_rx_desc_list(
@@ -17362,9 +17564,9 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_desc.c b/drivers/net/etherne
 +		desc->buffer2 = shadow->buffer2;
 +	}
 +}
-diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_desc.h b/drivers/net/ethernet/synopsys/gmac/gmac_desc.h
---- a/drivers/net/ethernet/synopsys/gmac/gmac_desc.h	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac_desc.h	2026-12-06 16:58:50.000000000 +0300
+diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-desc.h b/drivers/net/ethernet/synopsys/gmac/gmac-desc.h
+--- a/drivers/net/ethernet/synopsys/gmac/gmac-desc.h	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-desc.h	2026-12-06 16:58:50.000000000 +0300
 @@ -0,0 +1,483 @@
 +/*
 + * linux/arch/arm/mach-oxnas/gmac_desc.h
@@ -17849,9 +18051,9 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_desc.h b/drivers/net/etherne
 +
 +#endif  //  #if !defined(__GMAC_DESC_H__)
 +
-diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_ethtool.c b/drivers/net/ethernet/synopsys/gmac/gmac_ethtool.c
---- a/drivers/net/ethernet/synopsys/gmac/gmac_ethtool.c	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac_ethtool.c	2026-12-03 16:04:04.000000000 +0300
+diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-ethtool.c b/drivers/net/ethernet/synopsys/gmac/gmac-ethtool.c
+--- a/drivers/net/ethernet/synopsys/gmac/gmac-ethtool.c	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-ethtool.c	2026-12-13 17:41:08.000000000 +0300
 @@ -0,0 +1,248 @@
 +/*
 + * linux/arch/arm/mach-oxnas/gmac_ethtool.c
@@ -17875,9 +18077,9 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_ethtool.c b/drivers/net/ethe
 +
 +
 +#include "gmac.h"
-+#include "gmac_desc.h"
-+#include "gmac_ethtool.h"
-+#include "gmac_offload.h"
++#include "gmac-desc.h"
++#include "gmac-ethtool.h"
++#include "gmac-offload.h"
 +
 +#ifdef CONFIG_SYNOPSYS_GMAC_PHYLIB
 +#include <linux/phy.h>
@@ -18101,9 +18303,9 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_ethtool.c b/drivers/net/ethe
 +{
 +	netdev->ethtool_ops = &ethtool_ops;
 +}
-diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_ethtool.h b/drivers/net/ethernet/synopsys/gmac/gmac_ethtool.h
---- a/drivers/net/ethernet/synopsys/gmac/gmac_ethtool.h	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac_ethtool.h	2022-11-11 18:17:10.000000000 +0300
+diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-ethtool.h b/drivers/net/ethernet/synopsys/gmac/gmac-ethtool.h
+--- a/drivers/net/ethernet/synopsys/gmac/gmac-ethtool.h	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-ethtool.h	2022-11-11 18:17:10.000000000 +0300
 @@ -0,0 +1,26 @@
 +/*
 + * linux/arch/arm/mach-oxnas/gmac_ethtool.h
@@ -18133,8 +18335,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_ethtool.h b/drivers/net/ethe
 +
 diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac.h b/drivers/net/ethernet/synopsys/gmac/gmac.h
 --- a/drivers/net/ethernet/synopsys/gmac/gmac.h	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac.h	2026-12-06 16:43:53.000000000 +0300
-@@ -0,0 +1,279 @@
++++ b/drivers/net/ethernet/synopsys/gmac/gmac.h	2026-12-13 19:37:52.000000000 +0300
+@@ -0,0 +1,278 @@
 +/*
 + * linux/arch/arm/mach-oxnas/gmac.h
 + *
@@ -18180,7 +18382,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac.h b/drivers/net/ethernet/syn
 +
 +
 +#define ALLOW_AUTONEG
-+//#define SUPPORT_IPV6
++#define SUPPORT_IPV6
 +#define TEST_COPRO
 +#define USE_RX_CSUM
 +//#define GMAC_DEBUG
@@ -18217,14 +18419,13 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac.h b/drivers/net/ethernet/syn
 +
 +
 +enum {
-+#ifdef CONFIG_LEON_COPRO_TX_OFFLOAD
-+	NUM_DMA_DESCRIPTORS = OXNAS_SRAM_GMAC_DESCRIPTORS_SIZE / sizeof(gmac_dma_desc_t) / 2,
-+	NUM_RX_DMA_DESCRIPTORS = NUM_DMA_DESCRIPTORS,
-+	NUM_TX_DMA_DESCRIPTORS = NUM_DMA_DESCRIPTORS,
-+#else
 +	NUM_DMA_DESCRIPTORS = OXNAS_SRAM_GMAC_DESCRIPTORS_SIZE / sizeof(gmac_dma_desc_t),
-+	NUM_RX_DMA_DESCRIPTORS = NUM_DMA_DESCRIPTORS / 3,
++	NUM_RX_DMA_DESCRIPTORS = NUM_DMA_DESCRIPTORS / 2,
 +	NUM_TX_DMA_DESCRIPTORS = NUM_DMA_DESCRIPTORS - NUM_RX_DMA_DESCRIPTORS,
++#ifdef CONFIG_LEON_COPRO_TX_OFFLOAD
++	GMAC_ALLOC_SIZE_DMA_DESCRIPTORS = (NUM_RX_DMA_DESCRIPTORS + 1) * sizeof(gmac_dma_desc_t),
++#else
++	GMAC_ALLOC_SIZE_DMA_DESCRIPTORS = OXNAS_SRAM_GMAC_DESCRIPTORS_SIZE + sizeof(gmac_dma_desc_t),
 +#endif // CONFIG_LEON_COPRO_TX_OFFLOAD
 +	RX_DESC_REFILL_LIMIT = NUM_RX_DMA_DESCRIPTORS / 4,
 +};
@@ -18234,8 +18435,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac.h b/drivers/net/ethernet/syn
 +enum {
 +	COPRO_TX_QUEUE_NUM_ENTRIES = 16,
 +	COPRO_CMD_QUEUE_NUM_ENTRIES = 6,
-+	COPRO_FW_TX_QUEUE_SIZE = NUM_DMA_DESCRIPTORS * sizeof(gmac_dma_desc_t),
-+	COPRO_FW_POOL_SIZE = NUM_DMA_DESCRIPTORS * GMAC_POOL_SLOT_SIZE,
++	COPRO_FW_TX_QUEUE_SIZE = NUM_TX_DMA_DESCRIPTORS * sizeof(gmac_dma_desc_t),
++	COPRO_FW_POOL_SIZE = NUM_TX_DMA_DESCRIPTORS * GMAC_POOL_SLOT_SIZE,
 +};
 +
 +typedef struct gmac_fwd_intrs {
@@ -18416,8 +18617,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac.h b/drivers/net/ethernet/syn
 +
 diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/ethernet/synopsys/gmac/gmac-napi.c
 --- a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac-napi.c	2026-12-08 13:18:09.000000000 +0300
-@@ -0,0 +1,3932 @@
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-napi.c	2026-12-14 01:27:36.000000000 +0300
+@@ -0,0 +1,4185 @@
 +/*
 + * linux/arch/arm/mach-oxnas/gmac.c
 + *
@@ -18445,26 +18646,27 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +#include <linux/errno.h>
 +#include <linux/dma-mapping.h>
 +#include <linux/dma-direct.h>
++#include <linux/icmp.h>
 +#include <linux/if_vlan.h>
 +#include <linux/in.h>
 +#include <linux/udp.h>
++#ifdef CONFIG_SYNOPSYS_GMAC_PHYLIB
++#include <linux/phy.h>
++#endif
 +#include <linux/platform_device.h>
 +#include <linux/proc_fs.h>
 +#include <linux/seq_file.h>
 +#include <net/tcp.h>
 +
 +#include "gmac.h"
-+#include "gmac_ethtool.h"
-+#include "gmac_phy.h"
-+#include "gmac_desc.h"
-+#include "gmac_offload.h"
-+#include "gmac_reg.h"
++#include "gmac-ethtool.h"
++#include "gmac-phy.h"
++#include "gmac-desc.h"
++#include "gmac-offload.h"
++#include "gmac-reg.h"
++#include "gmac-test.h"
 +#ifdef CONFIG_LEON_COPRO_TX_OFFLOAD
 +#include "leon-gmac-copro-firmware.h"
-+#endif
-+
-+#ifdef CONFIG_SYNOPSYS_GMAC_PHYLIB
-+#include <linux/phy.h>
 +#endif
 +
 +
@@ -18520,6 +18722,11 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +static unsigned int copro_builtin_fw = 0;
 +module_param_named(builtinfw, copro_builtin_fw, uint, 0644);
 +MODULE_PARM_DESC(builtinfw, "Use builtin CoPro firmware (0 = try to load firmware from the file first)");
++static unsigned int gmac_coe_test = 0;
++module_param_named(coetest, gmac_coe_test, uint, 0644);
++MODULE_PARM_DESC(coetest, "Run GMAC COE Rx/Tx self-test on open (0 = skip)");
++static u32 gmac_coe_caps;
++
 +
 +static const struct platform_device_id plat_driver_ids[] = {
 +	{ .name = "gmac" },
@@ -18549,6 +18756,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +static int gmac_set_mac_address(struct net_device *netdev, void *p);
 +static void gmac_set_rx_mode(struct net_device *netdev);
 +static void gmac_tx_timeout(struct net_device *netdev, unsigned int txqueue);
++static netdev_features_t gmac_features_check(struct sk_buff *skb,
++	struct net_device *dev, netdev_features_t features);
 +
 +
 +static struct net_device_ops gmac_ops =
@@ -18564,6 +18773,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	.ndo_set_mac_address = gmac_set_mac_address,
 +	.ndo_set_rx_mode = gmac_set_rx_mode,
 +	.ndo_tx_timeout = gmac_tx_timeout,
++	.ndo_features_check = gmac_features_check,
 +};
 +
 +
@@ -18987,7 +19197,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	unsigned int enable_pause = gmac_priv->using_pause;
 +#ifdef CONFIG_LEON_COPRO_TX_OFFLOAD
 +	copro_queue_cmd(GMAC_CMD_CHANGE_PAUSE_MODE, enable_pause, copro_ack_noop_callback);
-+#else // CONFIG_LEON_COPRO_TX_OFFLOAD
++#else
 +	if (enable_pause) {
 +		mac_reg_set_mask(MAC_FLOW_CNTL_REG, (1UL << MAC_FLOW_CNTL_TFE_BIT));
 +	} else {
@@ -19095,7 +19305,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +				&frag_offset, GMAC_RX_FRAG_SIZE, gfp);
 +			if (unlikely(!page)) {
 +				// Can't refill any more Rx descriptor ring entries
-+				gmac_warn("Cannot allocate fragment\n");
++				if (net_ratelimit())
++					gmac_warn("Cannot allocate fragment\n");
 +				break;
 +			}
 +
@@ -19256,7 +19467,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	return get_ktype(kobj) == &ktype_gmac_link_state;
 +}
 +
-+static const char* gmac_link_state_hotplug_name(const struct kobject *kobj) {
++static const char *gmac_link_state_hotplug_name(const struct kobject *kobj) {
 +	return "gmac_link_state";
 +}
 +
@@ -19437,16 +19648,207 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	return eth_protocol == ETH_P_IP;
 +}
 +
++// Reading big-endian fields byte-by-byte: on ARMv5, a 32-bit access at an address
++// congruent to 2 mod 4 results in rotated data, and skb->data does not guarantee L3 alignment
++static inline u16 gmac_rd_be16(const u8 *p)
++{
++	return ((u16)p[0] << 8) | p[1];
++}
++
++static inline int is_hw_checksummable(unsigned short protocol)
++{
++	return (protocol == IPPROTO_TCP) || (protocol == IPPROTO_UDP)
++		|| (protocol == IPPROTO_ICMP);
++}
++
 +#ifdef SUPPORT_IPV6
 +static inline int is_ipv6_packet(unsigned short eth_protocol)
 +{
 +	return eth_protocol == ETH_P_IPV6;
 +}
-+#endif
 +
-+static inline int is_hw_checksummable(unsigned short protocol)
++static inline int is_hw_checksummable6(unsigned short protocol)
 +{
-+	return (protocol == IPPROTO_TCP) || (protocol == IPPROTO_UDP) || (protocol == IPPROTO_ICMP);
++	return protocol == IPPROTO_TCP || protocol == IPPROTO_UDP
++		|| protocol == IPPROTO_ICMPV6;
++}
++
++// Traverse the IPv6 extension header chain, starting from the beginning of the fixed header. 
++// 'l3' is the offset to the ipv6hdr; 'avail' is the limit for available bytes. 
++// For Hop-by-Hop (HbH), Routing, and Destination Options headers, the Checksum Offload Engine (COE)
++// is verified to handle the calculation correctly. 
++// For Fragment, AH, ESP, No-Next, unknown, or Jumbogram headers, this returns -1:
++// in these cases, the receiving COE bypasses the checksum verification,
++// while the transmitting COE would calculate an incorrect checksum. 
++// Returns: the L4 offset (>=0) and the protocol number (via the 'l4' pointer), or -1.
++static inline int gmac_v6_walk(const u8 *p, int avail, int l3, u8 *l4)
++{
++	int off = l3 + 40;
++	u8 nh;
++	int i;
++
++	if (avail < l3 + 40)
++		return -1;
++	if ((p[l3] >> 4) != 6)
++		return -1;
++	// Jumbogram: payload_len == 0
++	if (p[l3 + 4] == 0 && p[l3 + 5] == 0)
++		return -1;
++	nh = p[l3 + 6];
++
++	for (i = 0; i < GMAC_IPV6_EXT_WALK_MAX; i++) {
++		int hlen;
++
++		switch (nh) {
++		case IPPROTO_TCP:
++		case IPPROTO_UDP:
++		case IPPROTO_ICMPV6:
++			*l4 = nh;
++			return off;
++		case IPPROTO_HOPOPTS:
++		case IPPROTO_ROUTING:
++		case IPPROTO_DSTOPTS:
++			if (avail < off + 2)
++				return -1;
++			hlen = (p[off + 1] + 1) * 8;
++			break;
++		default:
++			return -1;
++		}
++		if (avail < off + hlen)
++			return -1;
++		nh = p[off];
++		off += hlen;
++	}
++	return -1;
++}
++#endif // SUPPORT_IPV6
++
++// Can COE correctly count checksum of this frame? 
++// Capability map obtained by self-test (gmac-test.c, caps=0x1fff7f): 
++// counts: IPv4 (including IHL>5) and IPv6 (hbh/routing/dst-opts, chains) 
++// + TCP/UDP/ICMP(v6), single tag 0x8100; 
++// doesn't count: 0x88a8, double tags, SCTP (CRC32c), tunnels, non-IP; 
++// DANGER: fragments IPv4/IPv6, AH, ESP - TX adds the amount as for 
++// the whole datagram, i.e. wrong. 
++// true = h/w will handle it; false = should be calculated by ARM/stack. 
++static inline bool gmac_tx_csum_ok(struct sk_buff *skb, u8 *l4proto)
++{
++	const u8 *d = skb->data;
++	int avail = skb_headlen(skb);
++	int off, l3, l4;
++	u16 etype;
++	u8 proto = -1;
++
++	if (skb->ip_summed != CHECKSUM_PARTIAL)
++		return true;    // nothing to count
++
++	// COE only parses the outer header: the tunnel's csum_start
++	// points inward, the h/w will read the wrong area
++	if (skb->encapsulation)
++		return false;
++
++	if (avail < ETH_HLEN)
++		return false;
++
++	// VLAN: MAC understands only single tag 0x8100.
++	// 1st ethertype pos = 12; after tag = 16
++	off = ETH_HLEN - 2;
++	etype = gmac_rd_be16(d + off);
++	if (etype == ETH_P_8021Q || etype == ETH_P_8021AD) {
++		if (etype != ETH_P_8021Q)
++			return false;   // 0x88a8 not recognized
++		off += VLAN_HLEN;
++		if (avail < off + 2)
++			return false;
++		etype = gmac_rd_be16(d + off);
++		if (etype == ETH_P_8021Q || etype == ETH_P_8021AD)
++			return false;   // 2nd tag
++	}
++	l3 = off + 2;
++
++	if (etype == ETH_P_IP) {
++		int ihl;
++
++		if (avail < l3 + 20)
++			return false;
++		if ((d[l3] >> 4) != 4)
++			return false;
++		ihl = (d[l3] & 0x0f) * 4;
++		if (ihl < 20 || avail < l3 + ihl)
++			return false;
++		// MF or non-zero fragment offset
++		if (gmac_rd_be16(d + l3 + 6) & (IP_MF | IP_OFFSET))
++			return false;
++		proto = d[l3 + 9];
++		l4 = l3 + ihl;
++	}
++#ifdef SUPPORT_IPV6
++	else if (etype == ETH_P_IPV6) {
++		l4 = gmac_v6_walk(d, avail, l3, &proto);
++		if (l4 < 0)
++			return false;
++	}
++#endif
++	else {
++		// non-IP
++		return false;
++	}
++
++	// The checksum field must be located where the COE expects it, and the start
++	// of the checksumming must match the parsed L4. This eliminates the arbitrary
++	// csum_start/csum_offset that HW_CSUM promises
++	if (avail < l4 + 4)
++		return false;
++	if (skb_checksum_start_offset(skb) != l4)
++		return false;
++
++	switch (proto) {
++	case IPPROTO_TCP:
++		if (skb->csum_offset != offsetof(struct tcphdr, check) || avail < l4 + 20)
++			return false;
++		break;
++	case IPPROTO_UDP:
++		if (skb->csum_offset != offsetof(struct udphdr, check))
++			return false;
++		break;
++	case IPPROTO_ICMP:
++	case IPPROTO_ICMPV6:
++		if (skb->csum_offset != offsetof(struct icmphdr, checksum))
++			return false;
++		break;
++	default:
++		// SCTP, GRE, etc.
++		return false;
++	}
++
++	if (l4proto != NULL)
++		*l4proto = proto;
++	return true;
++}
++
++static netdev_features_t gmac_features_check(struct sk_buff *skb,
++	struct net_device *dev, netdev_features_t features)
++{
++	if (!gmac_tx_csum_ok(skb, NULL))
++		features &= ~(NETIF_F_HW_CSUM | NETIF_F_IP_CSUM
++			| NETIF_F_IPV6_CSUM | NETIF_F_TSO | NETIF_F_TSO6);
++
++#ifdef CONFIG_LEON_COPRO_TX_OFFLOAD
++	// GSO, which CoPro is unable to segment (not TCPv4/TCPv6).
++	if (skb_is_gso(skb)) {
++		if (!(skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 | SKB_GSO_TCPV6)))
++			features &= ~(NETIF_F_TSO | NETIF_F_TSO6);
++		else {
++			int nh_len = skb_transport_offset(skb) + tcp_hdrlen(skb);
++
++			if (nh_len > GMAC_POOL_HDR_MAX || skb_headlen(skb) < nh_len)
++				features &= ~(NETIF_F_TSO | NETIF_F_TSO6);
++		}
++	}
++#endif // CONFIG_LEON_COPRO_TX_OFFLOAD
++
++	return features;
 +}
 +
 +static u32 unmap_rx_page(const rx_frag_info_t *fi)
@@ -19513,18 +19915,16 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +			return CHECKSUM_NONE;
 +		iph = (const struct iphdr *)(data + hdr_len);
 +		// GMAC H/W can count checksums only for non-fragmented IP-packets
-+		if (!(iph->frag_off & htons(IP_MF | IP_OFFSET))
-+			&& is_hw_checksummable(iph->protocol))
++		if (!(iph->frag_off & htons(IP_MF | IP_OFFSET)) && is_hw_checksummable(iph->protocol))
 +			return CHECKSUM_UNNECESSARY;
 +	}
 +#ifdef SUPPORT_IPV6
 +	else {
-+		const struct ipv6hdr *ip6;
++		u8 l4;
 +
-+		if (avail < hdr_len + (int)sizeof(struct ipv6hdr))
++		if (gmac_v6_walk(data, avail, hdr_len, &l4) < 0)
 +			return CHECKSUM_NONE;
-+		ip6 = (const struct ipv6hdr *)(data + hdr_len);
-+		if (is_hw_checksummable(ip6->nexthdr))
++		if (is_hw_checksummable6(l4))
 +			return CHECKSUM_UNNECESSARY;
 +	}
 +#endif // SUPPORT_IPV6
@@ -19948,37 +20348,42 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +		nr_frags = skb_shinfo(skb)->nr_frags;
 +	}
 +
++	for (i = 0; i < nr_frags; i++) {
++		if (unlikely(skb_frag_size(&skb_shinfo(skb)->frags[i]) > 0xFFFF)) {
++			if (skb_linearize(skb)) {
++				gmac_priv->stats.tx_dropped++;
++				dev_kfree_skb_any(skb);
++				return -ENOMEM;
++			}
++			nr_frags = skb_shinfo(skb)->nr_frags;
++			break;
++		}
++	}
++
 +	// Is h/w checksumming and possibly TSO required
 +	if (skb->ip_summed == CHECKSUM_PARTIAL) {
-+		u8 l4 = 0;
-+
-+		if (skb_is_gso(skb)) {
-+			/* TSO/TSO6 — единственные GSO, которые мы объявляем */
-+			l4 = IPPROTO_TCP;
++		u8 l4;
++		if (gmac_tx_csum_ok(skb, &l4)) {
++			if (l4 == IPPROTO_TCP)
++				flags |= 1UL << TX_JOB_FLAGS_L4_TCP_BIT;
++			else if (l4 == IPPROTO_UDP)
++				flags |= 1UL << TX_JOB_FLAGS_L4_UDP_BIT;
++			else
++				flags |= 1UL << TX_JOB_FLAGS_L4_ICMP_BIT;
 +		}
-+		else if (ntohs(skb->protocol) == ETH_P_IP) {
-+			l4 = ip_hdr(skb)->protocol;
-+		}
-+#ifdef SUPPORT_IPV6
-+		else if (ntohs(skb->protocol) == ETH_P_IPV6) {
-+			l4 = ipv6_hdr(skb)->nexthdr;
-+		}
-+#endif
-+
-+		if (l4 == IPPROTO_TCP)
-+			flags |= (1UL << TX_JOB_FLAGS_ACCELERATE_BIT) | (1UL << TX_JOB_FLAGS_L4_TCP_BIT);
-+		else if (l4 == IPPROTO_UDP)
-+			flags |= (1UL << TX_JOB_FLAGS_ACCELERATE_BIT) | (1UL << TX_JOB_FLAGS_L4_UDP_BIT);
 +		else if (skb_checksum_help(skb)) {
 +			gmac_priv->stats.tx_dropped++;
 +			dev_kfree_skb_any(skb);
 +			return -EINVAL;
 +		}
++
++		if (flags && skb_is_gso(skb))
++			flags |= 1UL << TX_JOB_FLAGS_ACCELERATE_BIT;
 +	}
 +
 +	// Get a DMA mapping of the packet's data
 +	hdr_dma_address = dma_map_single(&skb->dev->dev, skb->data, skb_headlen(skb),
-+        (flags & (1u << TX_JOB_FLAGS_ACCELERATE_BIT)) ? DMA_BIDIRECTIONAL : DMA_TO_DEVICE);
++        (flags & (1UL << TX_JOB_FLAGS_ACCELERATE_BIT)) ? DMA_BIDIRECTIONAL : DMA_TO_DEVICE);
 +	if (dma_mapping_error(&skb->dev->dev, hdr_dma_address)) {
 +		gmac_priv->stats.tx_dropped++;
 +		dev_kfree_skb_any(skb);
@@ -19992,14 +20397,26 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	// fragment info. storage within the job structure
 +	for (i = 0; i < nr_frags; ++i) {
 +		skb_frag_t *skbfrag = &skb_shinfo(skb)->frags[i];
-+
-+		job->frag_ptr_[i] = dma_map_page(
++		dma_addr_t frag_dma = dma_map_page(
 +			&skb->dev->dev,
 +			skb_frag_page(skbfrag),
 +			skb_frag_off(skbfrag),
 +			skb_frag_size(skbfrag),
 +			DMA_TO_DEVICE);
-+
++		if (unlikely(dma_mapping_error(&skb->dev->dev, frag_dma))) {
++			while (--i >= 0)
++				dma_unmap_page(&skb->dev->dev, job->frag_ptr_[i],
++					job->frag_len_[i], DMA_TO_DEVICE);
++			dma_unmap_single(&skb->dev->dev, hdr_dma_address,
++				skb_headlen(skb),
++				(flags & (1UL << TX_JOB_FLAGS_ACCELERATE_BIT))
++					? DMA_BIDIRECTIONAL : DMA_TO_DEVICE);
++			gmac_priv->tx_skb_by_job[job_idx(job)] = NULL;
++			gmac_priv->stats.tx_dropped++;
++			dev_kfree_skb_any(skb);
++			return -EIO;
++		}
++		job->frag_ptr_[i] = frag_dma;
 +		job->frag_len_[i] = skb_frag_size(skbfrag);
 +	}
 +	if (nr_frags < COPRO_NUM_TX_FRAGS_DIRECT)
@@ -20061,8 +20478,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +{
 +	volatile gmac_tx_que_ent_t *job;
 +	bool is_full;
-+
-+	atomic_set(&gmac_hang_timeouts, 0);
++	bool completed = false;
 +
 +	// Process all available completed jobs
 +	while ((job = tx_que_get_finished_job())) {
@@ -20083,7 +20499,11 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +		gmac_priv->stats.tx_carrier_errors += carrier;
 +		gmac_priv->stats.collisions        += collisions;
 +		gmac_priv->stats.tx_errors += (aborted + carrier);
++		completed = true;
 +	}
++	if (completed)
++		atomic_set(&gmac_hang_timeouts, 0);
++
 +	is_full = tx_que_is_full(&gmac_priv->tx_queue_);
 +
 +	// If the network stack's Tx queue was stopped and we now have resources
@@ -20173,40 +20593,55 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +
 +static int gmac_start_tx(struct sk_buff *skb, struct net_device *netdev)
 +{
-+	const struct skb_shared_info    *shinfo = skb_shinfo(skb);
-+	const skb_frag_t                *skbfrag;
-+	int                             fragment_count = shinfo->nr_frags + 1;
-+	tx_frag_info_t                  fragments[fragment_count], *frag;
-+	int                             frag_index;
-+	int                             descriptor_count;
++	tx_frag_info_t fragments[MAX_SKB_FRAGS + 1], *frag;
++	const struct skb_shared_info *shinfo;
++	const skb_frag_t *skbfrag;
++	int fragment_count, frag_index, descriptor_count;
 +
-+	// Get consistent DMA mappings for the SDRAM to be DMAed from by the GMAC,
-+	// causing a flush from the CPU's cache to the memory.
++	if (skb->ip_summed == CHECKSUM_PARTIAL && !gmac_tx_csum_ok(skb, NULL)) {
++		if (unlikely(skb_checksum_help(skb))) {
++			gmac_priv->stats.tx_dropped++;
++			dev_kfree_skb_any(skb);
++			return NETDEV_TX_OK;
++		}
++	}
 +
-+	// Do the DMA mappings before touching the Tx descriptor state, as this
-+	// can be a long operation involving cache flushing
++	shinfo = skb_shinfo(skb);
++	if (unlikely(shinfo->nr_frags > MAX_SKB_FRAGS)) {
++		gmac_priv->stats.tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++	fragment_count = shinfo->nr_frags + 1;
 +
 +	descriptor_count = 0;
 +	frag = fragments;
 +	skbfrag = shinfo->frags - 1;
 +
-+	// Map the main buffer (frag_index = 0) and then any SG fragments
 +	for (frag_index = 0; frag_index < fragment_count; frag_index++) {
 +		u16 count = 1;
 +
 +		frag->length = frag_index == 0 ? skb_headlen(skb) : skb_frag_size(skbfrag);
 +		frag->phys_adr = dma_map_single(
 +			&netdev->dev,
-+			frag_index == 0 ? skb->data : page_address(skb_frag_page(skbfrag)) + skb_frag_off(skbfrag),
++			frag_index == 0 ? skb->data
++				: page_address(skb_frag_page(skbfrag)) + skb_frag_off(skbfrag),
 +			frag->length,
 +			DMA_TO_DEVICE);
-+		BUG_ON(dma_mapping_error(&netdev->dev, frag->phys_adr));
++		if (unlikely(dma_mapping_error(&netdev->dev, frag->phys_adr))) {
++			while (frag > fragments) {
++				frag--;
++				dma_unmap_single(&netdev->dev, frag->phys_adr,
++					frag->length, DMA_TO_DEVICE);
++			}
++			gmac_priv->stats.tx_dropped++;
++			dev_kfree_skb_any(skb);
++			return NETDEV_TX_OK;
++		}
 +
-+		if (gmac_priv->netdev->mtu >= (GMAC_MAX_DESC_LEN - ETH_HLEN)) {
++		if (netdev->mtu >= (GMAC_MAX_DESC_LEN - ETH_HLEN)) {
 +			count = frag->length >> GMAC_MAX_DESC_ORDER;
 +			if (frag->length & GMAC_MAX_DESC_MASK)
-+				count++;
-+			if ((count * GMAC_MAX_DESC_LEN) < frag->length)
 +				count++;
 +		}
 +		descriptor_count += count;
@@ -20216,31 +20651,21 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +		frag++;
 +	}
 +
-+	// Are sufficicent descriptors available for writing by the CPU?
 +	if (unlikely(available_for_write(&gmac_priv->tx_gmac_desc_list_info) < descriptor_count)) {
-+		gmac_warn("Ring full and pending packet already queued\n");
 +		netif_stop_queue(netdev);
 +		goto xmit_busy;
 +	}
 +
-+	// Construct the GMAC DMA descriptor
 +	set_tx_descriptor(skb, fragments);
-+
-+	// Record start of transmission, so timeouts will work once they're
-+	// implemented
 +	netif_trans_update(netdev);
-+
-+	// Poke the transmitter to look for available Tx descriptors, as we have
-+	// just added one, in case it had previously found there were no more
-+	// pending transmission
 +	gmac_tx_poll_demand();
-+
 +	return NETDEV_TX_OK;
 +
 +xmit_busy:
 +	while (frag > fragments) {
 +		frag--;
-+		dma_unmap_single(&gmac_priv->netdev->dev, frag->phys_adr, frag->length, DMA_TO_DEVICE);
++		dma_unmap_single(&netdev->dev, frag->phys_adr, frag->length,
++			DMA_TO_DEVICE);
 +	}
 +	return NETDEV_TX_BUSY;
 +}
@@ -20463,6 +20888,19 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +			gmac_int_en_set(DMA_INT_ENABLE_NAI_MASK
 +				| DMA_INT_ENABLE_TXRX_MASK
 +				| DMA_INT_ENABLE_VX_MASK);
++
++			// INT_EN_SET is long, then check again
++			if (rx_available_for_read(&gmac_priv->rx_gmac_desc_list_info, NULL)
++			    || !gmac_tx_ring_empty()
++			    || atomic_read(&gmac_priv->int_status)) {
++				if (napi_schedule_prep(napi)) {
++					atomic_and(~(DMA_INT_ENABLE_NAI_MASK
++						| DMA_INT_ENABLE_TXRX_MASK
++						| DMA_INT_ENABLE_VX_MASK),
++						&gmac_priv->int_enable);
++					__napi_schedule(napi);
++				}
++			}
 +		}
 +		if (!gmac_tx_ring_empty()) {
 +			if (napi_schedule_prep(napi))
@@ -21100,8 +21538,6 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	wmb();
 +
 +	// Tell the CoPro to re-read parameters
-+	// (PATCH 1: the ACK is completed in hardirq, so this wait works even though
-+	//  NAPI is not enabled yet at this point)
 +	copro_queue_cmd(GMAC_CMD_UPDATE_PARAMS, 0, copro_update_callback);
 +
 +	// Wait until the CoPro acknowledges that the update of parameters is complete
@@ -21122,15 +21558,12 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	}
 +
 +	gmac_priv->copro_started = 1;
-+	// Program GMAC Tx descriptor base to the CoPro's workspace, where
-+	// the firmware builds GMAC descriptors for each queued Tx job
-+//	dma_reg_write(DMA_TX_DESC_ADR_REG, gmac_priv->copro_params_.free_start_);
-+	// PATCH (fix LEON-Tx): do NOT program DMA_TX_DESC_ADR_REG from the ARM.
-+	// Stock 2.6.24 never wrote it with CONFIG_LEON_OFFLOAD_TX - the
-+	// firmware owns the Tx descriptor ring and programs the register
++	// Stock 2.6.24 never wrote DMA_TX_DESC_ADR_REG with CONFIG_LEON_OFFLOAD_TX
++	// - the firmware owns the Tx descriptor ring and programs the register
 +	// itself when it builds a chain. Overwriting it from gmac_up() right
 +	// after GMAC_CMD_START can point the Tx DMA at a stale/uninitialised
 +	// descriptor area
++//	dma_reg_write(DMA_TX_DESC_ADR_REG, gmac_priv->copro_params_.free_start_);
 +
 +#endif // CONFIG_LEON_COPRO_TX_OFFLOAD
 +
@@ -21225,7 +21658,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +		gmac_priv->rx_buffers_per_page = 0;
 +	}
 +
-+	// single-frag way possible only if fragment fully fits in block of the pool */
++	// single-frag way possible only if fragment fully fits in block of the pool
 +	if (!gmac_priv->rx_buffers_per_page
 +		&& GMAC_RX_SKB_SIZE(gmac_priv->rx_buffer_size_) > GMAC_PP_ALLOC_SIZE)
 +	{
@@ -21542,11 +21975,14 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	// Update the CoPro's parameters with the current MTU (may change between opens)
 +	gmac_priv->copro_params_.mtu_ = netdev->mtu;
 +
++	gmac_info("Using %u Rx skb ring elements, %u Rx and %u Tx (offloaded by CoPro) DMA descriptors\n",
++		TX_SKB_RING_ELEMENTS, NUM_RX_DMA_DESCRIPTORS, gmac_priv->copro_params_.num_tx_descs_);
++
 +	// Request CoPro firmware from userspace or fallback to builtin one
 +	gmac_init_copro();
 +
 +	// Print the layout so the workspace can be checked against the SRAM map / LEON image location
-+	gmac_info("CoPro SRAM: params=0x%08X fwd=0x%08X cmd=0x%08X..0x%08X tx=0x%08X..0x%08X ws=0x%08X..0x%08X\n",
++	gmac_info("CoPro SRAM: params=0x%08X fwd=0x%08X cmd=0x%08X..0x%08X q=0x%08X..0x%08X dma=0x%08X..0x%08X pool=0x%08X..0x%08X\n",
 +		gmac_priv->shared_copro_params_phys,
 +		gmac_priv->copro_params_.fwd_intrs_mailbox_,
 +		gmac_priv->copro_params_.cmd_que_head_,
@@ -21554,18 +21990,22 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +		gmac_priv->copro_params_.tx_que_head_,
 +		gmac_priv->copro_params_.tx_que_tail_,
 +		gmac_priv->copro_params_.tx_descs_base_,
++		gmac_priv->copro_params_.free_start_,
++		gmac_priv->copro_params_.free_start_,
 +		gmac_priv->copro_params_.free_start_ + gmac_priv->copro_params_.num_tx_descs_ * GMAC_POOL_SLOT_SIZE);
 +
 +	// Enable selected semaphore register bits to cause ARM interrupts
 +	oxnas_sys_write(SYS_CTRL_SEMA_MASKA_CTRL, SEM_INTA_MASK);
 +	oxnas_sys_write(SYS_CTRL_SEMA_MASKB_CTRL, SEM_INTB_MASK);
-+
 +#ifdef TEST_COPRO
 +	// Send test commands to the CoPro
 +	gmac_test_copro();
 +#endif
 +
-+#endif // CONFIG_LEON_COPRO_TX_OFFLOAD
++#else // CONFIG_LEON_COPRO_TX_OFFLOAD
++	gmac_info("Using %u Rx skb ring elements, %u Rx and %u Tx DMA descriptors\n",
++		TX_SKB_RING_ELEMENTS, NUM_RX_DMA_DESCRIPTORS, NUM_TX_DMA_DESCRIPTORS);
++#endif
 +
 +	// Initialize sysfs for link state reporting
 +	status = gmac_link_state_init_sysfs();
@@ -21581,6 +22021,20 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	gmac_priv->mii_init_media = 1;
 +#ifndef CONFIG_SYNOPSYS_GMAC_PHYLIB
 +	gmac_priv->phy_force_negotiation = 1;
++#endif
++#ifdef USE_RX_CSUM
++	if (gmac_coe_test) {
++		static bool done;
++
++		if (!done) {
++			done = true;
++			if (gmac_coe_selftest(netdev, do_pre_reset_actions, do_post_reset_actions, &gmac_coe_caps) == 0) {
++				gmac_warn("No COE in GMAC core, clearing NETIF_F_RXCSUM\n");
++				netdev->features    &= ~NETIF_F_RXCSUM;
++				netdev->hw_features &= ~NETIF_F_RXCSUM;
++			}
++		}
++	}
 +#endif
 +	status = gmac_up(netdev);
 +	if (status) {
@@ -21608,8 +22062,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +static void gmac_netpoll(struct net_device *netdev)
 +{
 +#ifdef CONFIG_LEON_COPRO_TX_OFFLOAD
-+	// PATCH (fix netpoll): in CoPro mode the driver owns the
-+	// semaphore interrupts, not netdev->irq. Poll both of them
++	// In CoPro mode the driver owns the semaphore interrupts,
++	// not netdev->irq. Poll both of them
 +	disable_irq(SEM_A_INTERRUPT);
 +	gmac_common_irq_handler(SEM_A_INTERRUPT, netdev);
 +	enable_irq(SEM_A_INTERRUPT);
@@ -21685,14 +22139,15 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	s->ring_complete = LR(ring.complete);
 +	s->ring_full	= LR(ring.full);
 +}
-+/* Печать упакованной статистики задания */
++
++// Print summarized job statistics
 +static void gmac_seq_stats(struct seq_file *m, u32 st)
 +{
 +#define STAT_F(name)	((st >> TX_JOB_STATS_##name##_BIT) & \
-+			 ((1u << TX_JOB_STATS_##name##_NUM_BITS) - 1))
++	((1UL << TX_JOB_STATS_##name##_NUM_BITS) - 1))
 +	seq_printf(m, "bytes=%u pkts=%u abort=%u carrier=%u coll=%u",
-+		   STAT_F(BYTES), STAT_F(PACKETS), STAT_F(ABORT),
-+		   STAT_F(CARRIER), STAT_F(COLLISION));
++		STAT_F(BYTES), STAT_F(PACKETS), STAT_F(ABORT),
++		STAT_F(CARRIER), STAT_F(COLLISION));
 +#undef STAT_F
 +}
 +
@@ -21790,11 +22245,13 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	seq_printf(m, "[LEON] started=%u stopping=%u fault=%08x heartbeat=%u ws=%08x\n",
 +		s1.started, s1.stopping, s1.fault, s1.heartbeat, s1.ws);
 +	if (s1.fault)
-+		seq_printf(m, "[LEON] fault: %s%s%s%s\n",
++		seq_printf(m, "[LEON] fault: %s%s%s%s%s%s\n",
 +			s1.fault & (1 << GMAC_FAULT_TX_STOP_BIT)      ? "TX_STOP " : "",
 +			s1.fault & (1 << GMAC_FAULT_BAD_PARAMS_BIT)   ? "BAD_PARAMS " : "",
 +			s1.fault & (1 << GMAC_FAULT_L4_FLAGS_BIT)     ? "L4_FLAGS " : "",
-+			s1.fault & (1 << GMAC_FAULT_HDR_OVERSIZE_BIT) ? "HDR_OVERSIZE" : "");
++			s1.fault & (1 << GMAC_FAULT_HDR_OVERSIZE_BIT) ? "HDR_OVERSIZE" : "",
++			s1.fault & (1 << GMAC_FAULT_IPV6_REFUSE_BIT)  ? "IPV6_REFUSE " : "",
++			s1.fault & (1 << GMAC_FAULT_L3_MISMATCH_BIT)  ? "L3_MISMATCH" : "");
 +	seq_printf(m, "[LEON] cmd_q r=%08x tail=%08x cur=%08x params_ptr=%08x\n",
 +		LR(cmd_q.start), LR(cmd_q.end), s1.cmd_cur, LR(params_ptr));
 +	seq_printf(m, "[LEON] job_q head=%08x tail=%08x pending=%08x processed=%08x (%u entries)\n",
@@ -21802,7 +22259,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +		nd ? (unsigned)((LR(job_q.end) - LR(job_q.start))
 +			/ sizeof(gmac_tx_que_ent_t)) : 0);
 +	seq_printf(m, "[LEON] accum bytes=%u pkts=%u aborts=%u carrier=%u coll=%u\n",
-+		   LR(bytes), LR(packets), LR(aborts), LR(carrier), LR(collisions));
++		LR(bytes), LR(packets), LR(aborts), LR(carrier), LR(collisions));
 +
 +	// cmd queue and heartbeat
 +	c = (volatile gmac_cmd_que_ent_t *)gmac_copro_phys_to_virt(pp->cmd_que_head_);
@@ -21817,7 +22274,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +		if (op & (1u << GMAC_CMD_QUE_OWN_BIT))
 +			own_cmd++;
 +	}
-+	hb = gmac_priv->cmd_queue_.w_ptr_;	/* слот, куда встанет heartbeat */
++	hb = gmac_priv->cmd_queue_.w_ptr_;
 +	if (copro_queue_cmd(GMAC_CMD_HEARTBEAT, 0, copro_ack_noop_callback)) {
 +		seq_puts(m, "[HEARTBEAT] cmd queue FULL\n");
 +		hb = NULL;
@@ -21833,17 +22290,19 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +		u16 fl = j->flags_;
 +		int nf;
 +
-+		if (fl & (1u << TX_JOB_FLAGS_OWN_BIT))
++		if (fl & (1UL << TX_JOB_FLAGS_OWN_BIT))
 +			own_jobs++;
 +		for (nf = 0; nf < COPRO_NUM_TX_FRAGS_DIRECT && j->frag_len_[nf]; nf++)
 +			;
-+		seq_printf(m, "[JOB %2d] fl=%04x%s%s%s%s%s hlen=%u eth=%08x ip_off=%u l4_off=%u tso=%u frags=%d ",
++		seq_printf(m, "[JOB %2d] fl=%04x%s%s%s%s%s%s%s hlen=%u eth=%08x ip_off=%u l4_off=%u tso=%u frags=%d ",
 +			i, fl,
-+			fl & (1u << TX_JOB_FLAGS_OWN_BIT)        ? " OWN"   : "",
-+			fl & (1u << TX_JOB_FLAGS_TAKEN_BIT)      ? " TAKEN" : "",
-+			fl & (1u << TX_JOB_FLAGS_ACCELERATE_BIT) ? " ACC"   : "",
-+			fl & (1u << TX_JOB_FLAGS_L4_TCP_BIT)     ? " TCP"   : "",
-+			fl & (1u << TX_JOB_FLAGS_L4_UDP_BIT)     ? " UDP"   : "",
++			fl & (1UL << TX_JOB_FLAGS_OWN_BIT)        ? " OWN"   : "",
++			fl & (1UL << TX_JOB_FLAGS_TAKEN_BIT)      ? " TAKEN" : "",
++			fl & (1UL << TX_JOB_FLAGS_ACCELERATE_BIT) ? " ACC"   : "",
++			fl & (1UL << TX_JOB_FLAGS_L4_TCP_BIT)     ? " TCP"   : "",
++			fl & (1UL << TX_JOB_FLAGS_L4_UDP_BIT)     ? " UDP"   : "",
++			fl & (1UL << TX_JOB_FLAGS_L4_ICMP_BIT)    ? " ICMP"  : "",
++			fl & (1UL << TX_JOB_FLAGS_IP6_BIT)        ? " IP6"   : "",
 +			j->head_len_, j->ethhdr_, j->ip_off_, j->l4_off_,
 +			j->tso_size_, nf);
 +		// union: len_ is valid only when job is busy
@@ -21901,7 +22360,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +		seq_puts(m, "[DESC] ring not initialised\n");
 +	}
 +
-+	/* --- пул: обход свободного списка, а не адресов --- */
++	// pool: traversing the free list, rather than addresses
 +	if (nd && pool_hi > pool_lo) {
 +		u32 s = s1.pool_head;
 +		int n = 0, bad = 0;
@@ -21928,9 +22387,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +
 +	// 300 ms
 +	msleep(300);
-+	currx2 = dma_reg_read(DMA_CUR_TX_DESC_REG);
-+	currx2 = dma_reg_read(DMA_CUR_TX_DESC_REG);
-+	curtx2 = currx2;
++	curtx2 = dma_reg_read(DMA_CUR_TX_DESC_REG);
 +	currx2 = dma_reg_read(DMA_CUR_RX_DESC_REG);
 +	gmac_leon_snap_get(&s2);
 +	for (i = 0; i < COPRO_CMD_QUEUE_NUM_ENTRIES; i++)
@@ -22157,8 +22614,6 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	gmac_info("Found PHY: %s at addr %u, type 0x%08X -> %s\n", gmac_priv->phy_info, gmac_priv->phy_addr, gmac_priv->phy_type,
 +		(gmac_priv->ethtool_cmd.supported & SUPPORTED_1000baseT_Full) ? "10/100/1000" : "10/100");
 +#endif
-+	gmac_info("Using %u Rx and %u Tx DMA descriptors, %u skb ring elements\n",
-+		NUM_RX_DMA_DESCRIPTORS, NUM_TX_DMA_DESCRIPTORS, TX_SKB_RING_ELEMENTS);
 +	hw_set_mac_address(netdev->dev_addr);
 +	mac_reg_write(MAC_INT_MASK_REG, MAC_INT_DEFAULT_MASK);
 +	netdev->min_mtu = MIN_PACKET_SIZE;
@@ -22209,7 +22664,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +#ifdef CONFIG_DRIVERS_PRIVATE_IN_SRAM
 +	netdev = alloc_etherdev(0);
 +#else
-+	netdev = alloc_etherdev(sizeof(gmac_priv_t) + NUM_DMA_DESCRIPTORS * sizeof(gmac_dma_desc_t));
++	netdev = alloc_etherdev(sizeof(gmac_priv_t) + GMAC_ALLOC_SIZE_DMA_DESCRIPTORS);
 +#endif
 +	if (netdev == NULL) {
 +		gmac_err("Failed to allocate ethernet device\n");
@@ -22217,7 +22672,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +		goto init_err;
 +	}
 +#ifdef CONFIG_DRIVERS_PRIVATE_IN_SRAM
-+	gmac_priv = oxnas_sram_zalloc(sizeof(gmac_priv_t) + NUM_DMA_DESCRIPTORS * sizeof(gmac_dma_desc_t), NULL);
++	gmac_priv = oxnas_sram_zalloc(sizeof(gmac_priv_t) + GMAC_ALLOC_SIZE_DMA_DESCRIPTORS, NULL);
 +	if (gmac_priv == NULL) {
 +		gmac_err("Failed to allocate %u bytes for private data\n", sizeof(gmac_priv_t));
 +		err = -ENOMEM;
@@ -22278,13 +22733,13 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	netdev->dev.coherent_dma_mask = OXNAS_MAX_DMA_ADDRESS;
 +
 +#ifdef CONFIG_DESCRIPTORS_IN_SRAM
-+	gmac_priv->descriptors = oxnas_sram_zalloc(OXNAS_SRAM_GMAC_DESCRIPTORS_SIZE, &gmac_priv->descriptors_phys);
++	gmac_priv->descriptors = oxnas_sram_zalloc(GMAC_ALLOC_SIZE_DMA_DESCRIPTORS, &gmac_priv->descriptors_phys);
 +#else
 +	gmac_priv->descriptors = dma_alloc_coherent(
-+		&netdev->dev, OXNAS_SRAM_GMAC_DESCRIPTORS_SIZE, &gmac_priv->descriptors_phys, GFP_KERNEL);
++		&netdev->dev, GMAC_ALLOC_SIZE_DMA_DESCRIPTORS, &gmac_priv->descriptors_phys, GFP_KERNEL);
 +#endif
 +	if (gmac_priv->descriptors == NULL) {
-+		gmac_err("Failed to allocate %u bytes for GMAC descriptors\n", (u32)OXNAS_SRAM_GMAC_DESCRIPTORS_SIZE);
++		gmac_err("Failed to allocate %u bytes for GMAC descriptors\n", (u32)GMAC_ALLOC_SIZE_DMA_DESCRIPTORS);
 +		err = -ENODEV;
 +		goto init_err;
 +	}
@@ -22322,7 +22777,6 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +		struct net_device *netdev = gmac_priv->netdev;
 +
 +#ifdef CONFIG_SYNOPSYS_GMAC_PHYLIB
-+		/* PATCH PHYLIB: detach the PHY and remove the MDIO bus */
 +		gmac_phy_disconnect(netdev);
 +		gmac_mdio_unregister();
 +#endif // CONFIG_SYNOPSYS_GMAC_PHYLIB
@@ -22350,9 +22804,9 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-napi.c b/drivers/net/etherne
 +	}
 +}
 +module_exit(gmac_module_cleanup);
-diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_offload.c b/drivers/net/ethernet/synopsys/gmac/gmac_offload.c
---- a/drivers/net/ethernet/synopsys/gmac/gmac_offload.c	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac_offload.c	2026-12-08 07:25:30.000000000 +0300
+diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-offload.c b/drivers/net/ethernet/synopsys/gmac/gmac-offload.c
+--- a/drivers/net/ethernet/synopsys/gmac/gmac-offload.c	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-offload.c	2026-12-13 17:41:23.000000000 +0300
 @@ -0,0 +1,248 @@
 +/*
 + * Copyright (C) 2006 Oxford Semiconductor Ltd
@@ -22375,9 +22829,9 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_offload.c b/drivers/net/ethe
 +#ifdef CONFIG_LEON_COPRO_TX_OFFLOAD
 +
 +#include "gmac.h"
-+#include "gmac_desc.h"
-+#include "gmac_reg.h"
-+#include "gmac_offload.h"
++#include "gmac-desc.h"
++#include "gmac-reg.h"
++#include "gmac-offload.h"
 +
 +
 +void cmd_que_init(cmd_que_t *queue, gmac_cmd_que_ent_t *start, int num_entries)
@@ -22602,9 +23056,9 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_offload.c b/drivers/net/ethe
 +}
 +
 +#endif // #ifdef CONFIG_LEON_COPRO_TX_OFFLOAD
-diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_offload.h b/drivers/net/ethernet/synopsys/gmac/gmac_offload.h
---- a/drivers/net/ethernet/synopsys/gmac/gmac_offload.h	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac_offload.h	2026-12-06 18:40:51.000000000 +0300
+diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-offload.h b/drivers/net/ethernet/synopsys/gmac/gmac-offload.h
+--- a/drivers/net/ethernet/synopsys/gmac/gmac-offload.h	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-offload.h	2026-12-06 18:40:51.000000000 +0300
 @@ -0,0 +1,64 @@
 +/*
 + * linux/arch/arm/mach-oxnas/gmac-offload.h
@@ -22670,10 +23124,10 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_offload.h b/drivers/net/ethe
 +#endif // CONFIG_LEON_COPRO_TX_OFFLOAD
 +
 +#endif        //  #if !defined(__GMAC_OFFLOAD_H__)
-diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet/synopsys/gmac/gmac_phy.c
---- a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac_phy.c	2026-11-18 01:02:36.000000000 +0300
-@@ -0,0 +1,539 @@
+diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-phy.c b/drivers/net/ethernet/synopsys/gmac/gmac-phy.c
+--- a/drivers/net/ethernet/synopsys/gmac/gmac-phy.c	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-phy.c	2026-12-13 17:41:35.000000000 +0300
+@@ -0,0 +1,494 @@
 +/*
 + * linux/arch/arm/mach-oxnas/gmac_phy.c
 + *
@@ -22696,10 +23150,14 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +
 +
 +#include <linux/delay.h>
-+
++#include <linux/module.h>
++#include <linux/phy.h>
++#include <linux/platform_device.h>
++#ifdef CONFIG_SYNOPSYS_GMAC_PHYLIB
 +#include "gmac.h"
-+#include "gmac_phy.h"
-+#include "gmac_reg.h"
++#include "gmac-phy.h"
++#include "gmac-reg.h"
++#endif
 +
 +
 +static const int PHY_TRANSFER_TIMEOUT_MS = 100;
@@ -22728,8 +23186,6 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +        }
 +    }
 +
-+//    gmac_dbg("phyaddr=0x%x, phyreg=0x%x, phydata=0x%x\n", phyaddr, phyreg, data);
-+
 +    return data;
 +}
 +
@@ -22755,28 +23211,12 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +            break;
 +        }
 +    }
-+
-+//    gmac_dbg("phyaddr=0x%x, phyreg=0x%x, phydata=0x%x\n", phyaddr, phyreg, phydata);
 +}
 +
 +#ifdef CONFIG_SYNOPSYS_GMAC_PHYLIB
-+/* PATCH PHYLIB: PHY management via the kernel's PHY library.
-+ *
-+ * The GMAC's own MII management interface is exported as a struct mii_bus so
-+ * that phylib can discover the attached PHY and drive it with a proper
-+ * phy_driver (if one matches the PHY ID) or the generic C22 driver.  The
-+ * driver-side link configuration is done from gmac_phy_adjust_link(), the
-+ * callback phylib invokes whenever the negotiated link parameters change.
-+ * This replaces the hand-rolled polling watchdog state machine
-+ * (phy_detect/phy_reset/set_phy_negotiate_mode/mii_check_media_ex et al)
-+ * which is kept compiled in when the option is not defined. */
 +
-+#include <linux/module.h>
-+#include <linux/phy.h>
-+#include <linux/platform_device.h>
-+
-+/* The original driver scanned addresses 1..31 (phy_detect() starts at 1),
-+ * so do not let phylib probe address 0 either. */
++// The stock driver scanned addresses 1..31 (phy_detect() starts at 1),
++// so do not let phylib probe address 0 either
 +#define GMAC_MDIO_PHY_MASK	0x00000001
 +
 +/* Interrupt-less operation: the PHY is polled by phylib's state machine
@@ -22882,17 +23322,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +	snprintf(mdio_bus->id, MII_BUS_ID_SIZE, "%s", "gmac-mdio-0");
 +	mdio_bus->read = gmac_mdio_read;
 +	mdio_bus->write = gmac_mdio_write;
-+	mdio_bus->phy_mask = GMAC_MDIO_PHY_MASK;
++	mdio_bus->phy_mask = 0; //GMAC_MDIO_PHY_MASK;
 +	mdio_bus->parent = &gmac_priv->mdio_parent_pdev->dev;
-+	/* phy_attach_direct() compares the netdev owner (the module owning
-+	 * netdev->dev.parent->driver, i.e. us) with bus->owner and only takes a
-+	 * reference on the bus module when they differ: "For Ethernet device
-+	 * drivers that register their own MDIO bus, we will have bus->owner
-+	 * match ndev_mod, so we do not want to increment our own
-+	 * module->refcnt here, otherwise we would not be able to unload later
-+	 * on."  Set it to THIS_MODULE to match, and to keep the module pinned
-+	 * while the bus exists (mdiobus_register itself also relies on
-+	 * bus->owner for get/put_device bookkeeping). */
 +	mdio_bus->owner = THIS_MODULE;
 +
 +	status = mdiobus_register(mdio_bus);
@@ -22903,7 +23334,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +	}
 +	gmac_priv->mdio_bus = mdio_bus;
 +
-+	/* phylib instantiated the PHYs it found on the bus; take the first one */
++	// phylib instantiated the PHYs it found on the bus; take the first one
 +	phydev = phy_find_first(mdio_bus);
 +	if (phydev == NULL) {
 +		gmac_err("No PHY found\n");
@@ -22912,7 +23343,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +	}
 +
 +	status = phy_connect_direct(netdev, phydev, &gmac_phy_adjust_link,
-+				    PHY_INTERFACE_MODE_GMII);
++		PHY_INTERFACE_MODE_GMII);
 +	if (status) {
 +		gmac_err("Could not attach to PHY\n");
 +		gmac_mdio_unregister();
@@ -22921,9 +23352,9 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +
 +	gmac_priv->phydev = netdev->phydev;
 +
-+	/* Tell phylib the MAC can do symmetric and asymmetric pause frames;
-+	 * phy_support_asym_pause() copies the pause bits from the PHY's
-+	 * supported mask into its advertisement. */
++	// Tell phylib the MAC can do symmetric and asymmetric pause frames;
++	// phy_support_asym_pause() copies the pause bits from the PHY's
++	// supported mask into its advertisement
 +	phy_support_asym_pause(phydev);
 +
 +	phy_attached_info(phydev);
@@ -22941,20 +23372,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +
 +int gmac_mdio_register(void)
 +{
-+	/* The netdev is created by the module init code and has no parent
-+	 * device (the GMAC block is mapped by hand via oxnas_ioremap()), but
-+	 * phy_attach_direct() dereferences netdev->dev.parent->driver->owner
-+	 * unconditionally to take a module reference on the netdev's owner.
-+	 * Create a platform device that will serve both as the netdev's parent
-+	 * (SET_NETDEV_DEV, so dev->dev.parent->driver is the bound gmac
-+	 * platform driver) and as the MDIO bus parent for phylib's sysfs
-+	 * placement.  plat_driver (name "gmac") has no probe callback, which
-+	 * platform_probe() tolerates: it binds the device and returns 0.
-+	 * The device must be registered before gmac_phy_connect() attaches
-+	 * the PHY, and must outlive phy_disconnect() at module exit, hence
-+	 * it is freed by gmac_mdio_unregister() after the PHY is detached. */
-+	gmac_priv->mdio_parent_pdev =
-+		platform_device_register_simple("gmac", -1, NULL, 0);
++	gmac_priv->mdio_parent_pdev
++		= platform_device_register_simple("gmac", -1, NULL, 0);
 +	if (IS_ERR(gmac_priv->mdio_parent_pdev)) {
 +		int status = PTR_ERR(gmac_priv->mdio_parent_pdev);
 +		gmac_priv->mdio_parent_pdev = NULL;
@@ -22964,16 +23383,9 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +
 +	SET_NETDEV_DEV(gmac_priv->netdev, &gmac_priv->mdio_parent_pdev->dev);
 +
-+	/* platform_device_register_simple() registers the device, but the
-+	 * driver core binds plat_driver to it asynchronously from a deferred
-+	 * probe work; wait for the binding so that
-+	 * netdev->dev.parent->driver is not NULL when phy_attach_direct()
-+	 * runs.  The wait is bounded purely as a hang guard: binding on the
-+	 * platform bus normally completes before the register call returns
-+	 * (plat_driver is registered at the top of gmac_module_init()). */
 +	{
-+		unsigned long bind_timeout =
-+			jiffies + MS_TO_JIFFIES(PHY_TRANSFER_TIMEOUT_MS);
++		unsigned long bind_timeout
++			= jiffies + MS_TO_JIFFIES(PHY_TRANSFER_TIMEOUT_MS);
 +
 +		while (gmac_priv->mdio_parent_pdev->dev.driver == NULL) {
 +			if (time_after(jiffies, bind_timeout)) {
@@ -23003,7 +23415,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +	}
 +}
 +
-+#else /* !CONFIG_SYNOPSYS_GMAC_PHYLIB */
++#else // CONFIG_SYNOPSYS_GMAC_PHYLIB
 +
 +/*
 + * Finds and reports the PHY address
@@ -23086,91 +23498,88 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +
 +void set_phy_negotiate_mode(struct net_device *dev)
 +{
-+    struct mii_if_info *mii = &gmac_priv->mii;
-+    struct ethtool_cmd *ecmd = &gmac_priv->ethtool_cmd;
-+    u32                 bmcr;
++	struct mii_if_info *mii = &gmac_priv->mii;
++	struct ethtool_cmd *ecmd = &gmac_priv->ethtool_cmd;
++	u32 bmcr = mii->mdio_read(dev, mii->phy_id, MII_BMCR);
 +
-+	bmcr = mii->mdio_read(dev, mii->phy_id, MII_BMCR);
++	if (ecmd->autoneg == AUTONEG_ENABLE) {
++		u32 advert, tmp;
++		u32 advert2 = 0, tmp2 = 0;
 +
-+    if (ecmd->autoneg == AUTONEG_ENABLE) {
-+        u32 advert, tmp;
-+        u32 advert2 = 0, tmp2 = 0;
++		// Advertise only what has been requested
++		advert = mii->mdio_read(dev, mii->phy_id, MII_ADVERTISE);
++		tmp = advert & ~(ADVERTISE_ALL | ADVERTISE_100BASE4
++			| ADVERTISE_PAUSE_CAP | ADVERTISE_PAUSE_ASYM);
 +
-+//printk("set_phy_negotiate_mode() Auto negotiating link mode\n");
-+        // Advertise only what has been requested
-+        advert = mii->mdio_read(dev, mii->phy_id, MII_ADVERTISE);
-+        tmp = advert & ~(ADVERTISE_ALL | ADVERTISE_100BASE4 |
-+	                 ADVERTISE_PAUSE_CAP | ADVERTISE_PAUSE_ASYM);
++		if (ecmd->supported & (SUPPORTED_1000baseT_Full | ADVERTISE_1000HALF)) {
++			advert2 = mii->mdio_read(dev, mii->phy_id, MII_CTRL1000);
++			tmp2 = advert2 & ~(ADVERTISE_1000HALF | ADVERTISE_1000FULL);
++		}
 +
-+        if (ecmd->supported & (SUPPORTED_1000baseT_Full | ADVERTISE_1000HALF)) {
-+            advert2 = mii->mdio_read(dev, mii->phy_id, MII_CTRL1000);
-+            tmp2 = advert2 & ~(ADVERTISE_1000HALF | ADVERTISE_1000FULL);
-+        }
++		if (ecmd->advertising & ADVERTISED_10baseT_Half) {
++			tmp |= ADVERTISE_10HALF;
++		}
++		if (ecmd->advertising & ADVERTISED_10baseT_Full) {
++			tmp |= ADVERTISE_10FULL;
++		}
++		if (ecmd->advertising & ADVERTISED_100baseT_Half) {
++			tmp |= ADVERTISE_100HALF;
++		}
++		if (ecmd->advertising & ADVERTISED_100baseT_Full) {
++			tmp |= ADVERTISE_100FULL;
++		}
++		if ((ecmd->supported & SUPPORTED_1000baseT_Half) &&
++			(ecmd->advertising & ADVERTISED_1000baseT_Half)) {
++			tmp2 |= ADVERTISE_1000HALF;
++		}
++		if ((ecmd->supported & SUPPORTED_1000baseT_Full) &&
++			(ecmd->advertising & ADVERTISED_1000baseT_Full)) {
++			tmp2 |= ADVERTISE_1000FULL;
++		}
 +
-+        if (ecmd->advertising & ADVERTISED_10baseT_Half) {
-+            tmp |= ADVERTISE_10HALF;
-+        }
-+        if (ecmd->advertising & ADVERTISED_10baseT_Full) {
-+            tmp |= ADVERTISE_10FULL;
-+        }
-+        if (ecmd->advertising & ADVERTISED_100baseT_Half) {
-+            tmp |= ADVERTISE_100HALF;
-+        }
-+        if (ecmd->advertising & ADVERTISED_100baseT_Full) {
-+            tmp |= ADVERTISE_100FULL;
-+        }
-+        if ((ecmd->supported & SUPPORTED_1000baseT_Half) &&
-+            (ecmd->advertising & ADVERTISED_1000baseT_Half)) {
-+            tmp2 |= ADVERTISE_1000HALF;
-+        }
-+        if ((ecmd->supported & SUPPORTED_1000baseT_Full) &&
-+            (ecmd->advertising & ADVERTISED_1000baseT_Full)) {
-+            tmp2 |= ADVERTISE_1000FULL;
-+        }
++		if (ecmd->advertising & ADVERTISED_Pause) {
++			tmp |= ADVERTISE_PAUSE_CAP;
++		}
++		if (ecmd->advertising & ADVERTISED_Asym_Pause) {
++			tmp |= ADVERTISE_PAUSE_ASYM;
++		}
 +
-+        if (ecmd->advertising & ADVERTISED_Pause) {
-+            tmp |= ADVERTISE_PAUSE_CAP;
-+        }
-+        if (ecmd->advertising & ADVERTISED_Asym_Pause) {
-+            tmp |= ADVERTISE_PAUSE_ASYM;
-+        }
++		if (advert != tmp) {
++			mii->mdio_write(dev, mii->phy_id, MII_ADVERTISE, tmp);
++			mii->advertising = tmp;
++		}
++		if (advert2 != tmp2) {
++			mii->mdio_write(dev, mii->phy_id, MII_CTRL1000, tmp2);
++		}
 +
-+        if (advert != tmp) {
-+//printk("set_phy_negotiate_mode() Setting MII_ADVERTISE to 0x%08x\n", tmp);
-+            mii->mdio_write(dev, mii->phy_id, MII_ADVERTISE, tmp);
-+            mii->advertising = tmp;
-+        }
-+        if (advert2 != tmp2) {
-+//printk("set_phy_negotiate_mode() Setting MII_CTRL1000 to 0x%08x\n", tmp2);
-+            mii->mdio_write(dev, mii->phy_id, MII_CTRL1000, tmp2);
-+        }
++		// Auto-negotiate the link state
++		bmcr |= (BMCR_ANRESTART | BMCR_ANENABLE);
++		mii->mdio_write(dev, mii->phy_id, MII_BMCR, bmcr);
++	}
++	else {
++		u32 tmp;
 +
-+        // Auto-negotiate the link state
-+        bmcr |= (BMCR_ANRESTART | BMCR_ANENABLE);
-+        mii->mdio_write(dev, mii->phy_id, MII_BMCR, bmcr);
-+    } else {
-+        u32 tmp;
-+//printk("set_phy_negotiate_mode() Unilaterally setting link mode\n");
++		// Turn off auto negotiation, set speed and duplicitly unilaterally
++		tmp = bmcr & ~(BMCR_ANENABLE | BMCR_SPEED100 | BMCR_SPEED1000 | BMCR_FULLDPLX);
++		if (ecmd->speed == SPEED_1000) {
++			tmp |= BMCR_SPEED1000;
++		}
++		else if (ecmd->speed == SPEED_100) {
++			tmp |= BMCR_SPEED100;
++		}
 +
-+        // Turn off auto negotiation, set speed and duplicitly unilaterally
-+        tmp = bmcr & ~(BMCR_ANENABLE | BMCR_SPEED100 | BMCR_SPEED1000 | BMCR_FULLDPLX);
-+        if (ecmd->speed == SPEED_1000) {
-+            tmp |= BMCR_SPEED1000;
-+        } else if (ecmd->speed == SPEED_100) {
-+            tmp |= BMCR_SPEED100;
-+        }
++		if (ecmd->duplex == DUPLEX_FULL) {
++			tmp |= BMCR_FULLDPLX;
++			mii->full_duplex = 1;
++		}
++		else {
++			mii->full_duplex = 0;
++		}
 +
-+        if (ecmd->duplex == DUPLEX_FULL) {
-+            tmp |= BMCR_FULLDPLX;
-+            mii->full_duplex = 1;
-+        } else {
-+            mii->full_duplex = 0;
-+        }
-+
-+        if (bmcr != tmp) {
-+            mii->mdio_write(dev, mii->phy_id, MII_BMCR, tmp);
-+        }
-+    }
++		if (bmcr != tmp) {
++			mii->mdio_write(dev, mii->phy_id, MII_BMCR, tmp);
++		}
++	}
 +}
 +
 +u32 get_phy_capabilies(void)
@@ -23212,11 +23621,11 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.c b/drivers/net/ethernet
 +	return features;
 +}
 +
-+#endif /* CONFIG_SYNOPSYS_GMAC_PHYLIB */
-diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.h b/drivers/net/ethernet/synopsys/gmac/gmac_phy.h
---- a/drivers/net/ethernet/synopsys/gmac/gmac_phy.h	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac_phy.h	2026-11-18 00:15:27.000000000 +0300
-@@ -0,0 +1,89 @@
++#endif // CONFIG_SYNOPSYS_GMAC_PHYLIB
+diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-phy.h b/drivers/net/ethernet/synopsys/gmac/gmac-phy.h
+--- a/drivers/net/ethernet/synopsys/gmac/gmac-phy.h	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-phy.h	2026-12-11 13:13:20.000000000 +0300
+@@ -0,0 +1,78 @@
 +/*
 + * linux/arch/arm/mach-oxnas/gmac_phy.h
 + *
@@ -23236,13 +23645,9 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.h b/drivers/net/ethernet
 + * along with this program; if not, write to the Free Software
 + * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 + */
-+#if !defined(__GMAC_PHY_H__)
++#ifndef __GMAC_PHY_H__
 +#define __GMAC_PHY_H__
 +
-+//#include <asm/types.h>
-+//#include <linux/netdevice.h>
-+//#include <linux/mii.h>
-+//#include "gmac.h"
 +
 +#define PHY_TYPE_NONE					0
 +#define PHY_TYPE_MICREL_KS8721BL		0x00221619
@@ -23283,19 +23688,11 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.h b/drivers/net/ethernet
 +extern void gmac_phy_write(struct net_device *dev, int phyaddr, int phyreg, int phydata);
 +
 +#ifdef CONFIG_SYNOPSYS_GMAC_PHYLIB
-+/* PATCH PHYLIB: with CONFIG_SYNOPSYS_GMAC_PHYLIB the MDIO accessors double as
-+ * the mii_bus read/write callbacks and the PHY is probed/configured/monitored
-+ * by the kernel's PHY library, so only the low-level register accessors, the
-+ * MDIO bus glue and the phylib attach/teardown helpers are needed.
-+ * gmac_mdio_read()/gmac_mdio_write() are private to gmac_phy.c (they are
-+ * assigned to the bus callbacks, never called by name), so they are not
-+ * declared here.  change_gig_mode()/change_pause_mode() live in gmac-napi.c
-+ * and are declared there under gmac.h when phylib is enabled. */
 +extern int gmac_mdio_register(void);
 +extern void gmac_mdio_unregister(void);
 +extern int gmac_phy_connect(struct net_device *dev);
 +extern void gmac_phy_disconnect(struct net_device *dev);
-+#else
++#else // CONFIG_SYNOPSYS_GMAC_PHYLIB
 +extern void phy_detect(struct net_device *dev);
 +extern int phy_reset(struct net_device *dev);
 +extern void phy_powerdown(struct net_device *dev);
@@ -23303,12 +23700,13 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_phy.h b/drivers/net/ethernet
 +extern int is_phy_reset_complete(void);
 +extern void set_phy_negotiate_mode(struct net_device *dev);
 +extern u32 get_phy_capabilies(void);
-+#endif /* CONFIG_SYNOPSYS_GMAC_PHYLIB */
-+#endif        //  #if !defined(__GMAC_PHY_H__)
++#endif // CONFIG_SYNOPSYS_GMAC_PHYLIB
 +
-diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_reg.h b/drivers/net/ethernet/synopsys/gmac/gmac_reg.h
---- a/drivers/net/ethernet/synopsys/gmac/gmac_reg.h	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/gmac_reg.h	2026-12-06 08:02:55.000000000 +0300
++
++#endif // __GMAC_PHY_H__
+diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-reg.h b/drivers/net/ethernet/synopsys/gmac/gmac-reg.h
+--- a/drivers/net/ethernet/synopsys/gmac/gmac-reg.h	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-reg.h	2026-12-06 08:02:55.000000000 +0300
 @@ -0,0 +1,129 @@
 +/*
 + * linux/arch/arm/mach-oxnas/gmac_reg.h
@@ -23439,6 +23837,781 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac_reg.h b/drivers/net/ethernet
 +
 +#endif        //  #if !defined(__GMAC_REG_H__)
 +
+diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-test.c b/drivers/net/ethernet/synopsys/gmac/gmac-test.c
+--- a/drivers/net/ethernet/synopsys/gmac/gmac-test.c	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-test.c	2026-12-14 01:36:59.000000000 +0300
+@@ -0,0 +1,724 @@
++/**
++ * gmac-test.c - COE selftest (OX810, Synopsys GMAC core 3.3x).
++ *
++ * Operates BEFORE gmac_up(): The MAC is set to internal loopback (LM) mode, the PHY is set to
++ * digital loopback (for clocking purposes), and GMAC interrupts are disabled—so the LEON
++ * processor does not see them. A ring consisting of one Rx descriptor and one Tx descriptor
++ * is established in coherent memory.
++ *
++ * For each case:
++ *   RX ok   — correct sums         -> waiting for a clean RDES0
++ *   RX bl4  — corrupted sum L4     -> waiting for a PCE (+ES), IPC=0
++ *   RX bip  — corrupted sum IPv4   -> waiting for a IPC (+ES), PCE=0
++ *   TX full — both sums are zero, CIC=FULL     -> both must become correct
++ *   TX pay  — L4=pseudo-header, CIC=PAYLOAD    -> L4 updated, IP untouched
++ *   TX hdr  — IPv4 sum is zero, CIC=HDR        -> IP updated, L4 untouched
++ * For non-IP (ARP/LLDP) there is no checksum: check that CIC does NOT alter
++ * a SINGLE byte of the frame.
++ *
++ * DT=1 is mandatory: otherwise, the h/w silently discards frames with checksum errors.
++ * RSF+SF are mandatory: COE counts only on complete frames.
++ *
++ * Typical result on this GMAC:
++ * [   39.834412] net eth0: COE test: MAC ver=33 vend=11 HW_FEATURE=00000000 DEBUG=00000000
++ * [   39.906666] net eth0: COE v4-udp       RXok=00400320 bl4=00408321 bip=004083a0 rx=OK | TX full=ok pay=ok hdr=ok
++ * [   39.917171] net eth0: COE v4-tcp       RXok=00420320 bl4=00428321 bip=004283a0 rx=OK | TX full=ok pay=ok hdr=ok
++ * [   39.927837] net eth0: COE v4-tcpopt    RXok=004e0320 bl4=004e8321 bip=004e83a0 rx=OK | TX full=ok pay=ok hdr=ok
++ * [   39.938271] net eth0: COE v4-icmp      RXok=00400320 bl4=00408321 bip=004083a0 rx=OK | TX full=ok pay=ok hdr=ok
++ * [   39.948676] net eth0: COE v4opt-udp    RXok=00400320 bl4=00408321 bip=004083a0 rx=OK | TX full=ok pay=ok hdr=ok
++ * [   39.959069] net eth0: COE v4-frag0     RXok=00400320 bl4=00400320 bip=004083a0 rx=byp | TX full=ok pay=ok hdr=ok [bypass]
++ * [   39.970328] net eth0: COE v4-fragN     RXok=00400320 bl4=00400320 bip=004083a0 rx=byp | TX full=ok pay=ok hdr=ok [bypass]
++ * [   39.981593] net eth0: COE v4-sctp      RXok=00400320 bl4=00400320 bip=004083a0 rx=byp | TX full=byp pay=byp hdr=ok [bypass]
++ * [   39.992960] net eth0: COE v4-gre       RXok=00400320 bl4=ffffffff bip=004083a0 rx=byp | TX full=safe pay=n/a hdr=ok [bypass]
++ * [   40.004477] net eth0: COE v6-udp       RXok=004a0320 bl4=004a8321 bip=ffffffff rx=OK | TX full=ok pay=ok hdr=n/a
++ * [   40.014935] net eth0: COE v6-tcp       RXok=00560320 bl4=00568321 bip=ffffffff rx=OK | TX full=ok pay=ok hdr=n/a
++ * [   40.025426] net eth0: COE v6-tcpopt    RXok=00620320 bl4=00628321 bip=ffffffff rx=OK | TX full=ok pay=ok hdr=n/a
++ * [   40.035887] net eth0: COE v6-icmp6     RXok=004a0320 bl4=004a8321 bip=ffffffff rx=OK | TX full=ok pay=ok hdr=n/a
++ * [   40.046329] net eth0: COE v6-hbh       RXok=00520320 bl4=00528321 bip=ffffffff rx=OK | TX full=ok pay=ok hdr=n/a
++ * [   40.056757] net eth0: COE v6-dst       RXok=00520320 bl4=00528321 bip=ffffffff rx=OK | TX full=ok pay=ok hdr=n/a
++ * [   40.067192] net eth0: COE v6-rth       RXok=00520320 bl4=00528321 bip=ffffffff rx=OK | TX full=ok pay=ok hdr=n/a
++ * [   40.077668] net eth0: COE v6-hbh-dst   RXok=005a0320 bl4=005a8321 bip=ffffffff rx=OK | TX full=ok pay=ok hdr=n/a
++ * [   40.088128] net eth0: COE v6-frag      RXok=00520320 bl4=00520320 bip=ffffffff rx=byp | TX full=ok pay=ok hdr=n/a [bypass]
++ * [   40.099434] net eth0: COE v6-ah        RXok=00520320 bl4=00520320 bip=ffffffff rx=byp | TX full=ok pay=ok hdr=n/a [bypass]
++ * [   40.110728] net eth0: COE v6-esp       RXok=00520320 bl4=00520320 bip=ffffffff rx=byp | TX full=ok pay=ok hdr=n/a [bypass]
++ * [   40.121948] net eth0: COE v6-nonext    RXok=00420320 bl4=ffffffff bip=ffffffff rx=byp | TX full=safe pay=n/a hdr=n/a [bypass]
++ * [   40.133552] net eth0: COE 1q-v4-udp    RXok=00400720 bl4=00408721 bip=004087a0 rx=OK | TX full=ok pay=ok hdr=ok
++ * [   40.144003] net eth0: COE 1ad-v4-udp   RXok=00400320 bl4=00400320 bip=00400320 rx=- | TX full=no pay=no hdr=no
++ * [   40.154321] net eth0: COE qinq-v4      RXok=00400320 bl4=00400320 bip=00400320 rx=byp | TX full=byp pay=byp hdr=byp [bypass]
++ * [   40.165819] net eth0: COE 1q-v6-udp    RXok=004e0720 bl4=004e8721 bip=ffffffff rx=OK | TX full=ok pay=ok hdr=n/a
++ * [   40.176190] net eth0: COE arp          RXok=00400320 bl4=ffffffff bip=ffffffff rx=byp | TX full=safe pay=n/a hdr=n/a [bypass]
++ * [   40.187674] net eth0: COE lldp         RXok=00400320 bl4=ffffffff bip=ffffffff rx=byp | TX full=safe pay=n/a hdr=n/a [bypass]
++ * [   40.199217] net eth0: COE caps=001fff7f
++ * [   40.203095] net eth0: COE RX : v4=1 v6=1 v6ext=1 v4opt=1 icmp4=1 icmp6=1 vlan=1 qinq=0 ipc_sep=1
++ * [   40.212000] net eth0: COE TX : FULL v4=1 v6=1 ext=1 | PAY v4=1 v6=1 ext=1 | HDR v4=1 | icmp4=1 icmp6=1 | nonIP_safe=1
++ * [   40.222725] net eth0: COE bypass: rx_frag=1 tx_frag=1
++ *
++ */
++
++#include <linux/kernel.h>
++#include <linux/netdevice.h>
++#include <linux/etherdevice.h>
++#include <linux/dma-mapping.h>
++#include <linux/delay.h>
++#include <linux/if_ether.h>
++#include <linux/if_vlan.h>
++#include <linux/in.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/udp.h>
++#include <net/tcp.h>
++
++#include "gmac.h"
++#include "gmac-reg.h"
++#include "gmac-test.h"
++
++#define GT_BUF      256     // Rx/Tx buffer le
++#define GT_TRIES    2       // attempts on measurement
++#define GT_POLL     2000    // 2000 * 10us = 20 ms by frame
++#define GT_PBL      8       // = GMAC_DMA_BIRST_SIZE
++
++
++// Byte-wise writes: On ARMv5, a 32-bit write to address 2 mod 4 rotates
++static void be16(u8 *p, u16 v) { p[0] = (u8)(v >> 8); p[1] = (u8)v; }
++static void be32(u8 *p, u32 v)
++{
++	p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16);
++	p[2] = (u8)(v >> 8);  p[3] = (u8)v;
++}
++static u16 rd16(const u8 *p) { return ((u16)p[0] << 8) | p[1]; }
++
++static u32 cs_add(u32 sum, const void *p, int len)
++{
++	const u8 *b = p;
++	int i;
++
++	for (i = 0; i + 1 < len; i += 2)
++		sum += ((u32)b[i] << 8) | b[i + 1];
++	if (len & 1)
++		sum += (u32)b[len - 1] << 8;
++	return sum;
++}
++// collapsed WITHOUT inversion - this is the partial for CIC_PAYLOAD
++static u16 cs_raw(u32 sum)
++{
++	while (sum >> 16)
++		sum = (sum & 0xFFFF) + (sum >> 16);
++	return (u16)sum;
++}
++static u16 cs_fin(u32 sum) { return (u16)~cs_raw(sum); }
++
++
++enum { L3_NONE, L3_V4, L3_V6 };
++enum { L4_NONE, L4_UDP, L4_TCP, L4_ICMP, L4_ICMP6, L4_SCTP, L4_GRE };
++
++struct gt_case {
++	const char *name;
++	u16 etype;
++	u8  vlan;       // 0/1/2 tags
++	u8  ad;         // ext TPID = 0x88a8
++	u8  l3;
++	u8  ipopt;      // IPv4 options byte, multiple of 4
++	u8  extn;       // number of IPv6 ext-headers
++	u8  ext[3];
++	u8  l4;
++	u8  tcpopt;     // TCP options byte, multiple of 4
++	u8  frag;       // 0 none, 1 first (MF), 2 not first
++	u8  bypass;     // COE must refuse
++	u32 cap_rx, cap_full, cap_pay, cap_hdr;
++};
++
++static const struct gt_case gt_cases[] = {
++{ .name="v4-udp",    .etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_UDP,
++  .cap_rx=GMAC_COE_RX_V4, .cap_full=GMAC_COE_TX_FULL_V4,
++  .cap_pay=GMAC_COE_TX_PAY_V4, .cap_hdr=GMAC_COE_TX_HDR_V4 },
++{ .name="v4-tcp",    .etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_TCP,
++  .cap_rx=GMAC_COE_RX_V4, .cap_full=GMAC_COE_TX_FULL_V4,
++  .cap_pay=GMAC_COE_TX_PAY_V4, .cap_hdr=GMAC_COE_TX_HDR_V4 },
++{ .name="v4-tcpopt", .etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_TCP, .tcpopt=12,
++  .cap_rx=GMAC_COE_RX_V4, .cap_full=GMAC_COE_TX_FULL_V4,
++  .cap_pay=GMAC_COE_TX_PAY_V4 },
++{ .name="v4-icmp",   .etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_ICMP,
++  .cap_rx=GMAC_COE_RX_ICMP4, .cap_full=GMAC_COE_TX_ICMP4,
++  .cap_pay=GMAC_COE_TX_ICMP4, .cap_hdr=GMAC_COE_TX_HDR_V4 },
++{ .name="v4opt-udp", .etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_UDP, .ipopt=4,
++  .cap_rx=GMAC_COE_RX_V4OPT, .cap_full=GMAC_COE_TX_FULL_V4,
++  .cap_pay=GMAC_COE_TX_PAY_V4 },
++{ .name="v4-frag0",  .etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_UDP, .frag=1,
++  .bypass=1 },
++{ .name="v4-fragN",  .etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_UDP, .frag=2,
++  .bypass=1 },
++{ .name="v4-sctp",   .etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_SCTP, .bypass=1 },
++{ .name="v4-gre",    .etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_GRE,  .bypass=1 },
++{ .name="v6-udp",    .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_UDP,
++  .cap_rx=GMAC_COE_RX_V6, .cap_full=GMAC_COE_TX_FULL_V6,
++  .cap_pay=GMAC_COE_TX_PAY_V6 },
++{ .name="v6-tcp",    .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_TCP,
++  .cap_rx=GMAC_COE_RX_V6, .cap_full=GMAC_COE_TX_FULL_V6,
++  .cap_pay=GMAC_COE_TX_PAY_V6 },
++{ .name="v6-tcpopt", .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_TCP, .tcpopt=12,
++  .cap_rx=GMAC_COE_RX_V6, .cap_full=GMAC_COE_TX_FULL_V6,
++  .cap_pay=GMAC_COE_TX_PAY_V6 },
++{ .name="v6-icmp6",  .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_ICMP6,
++  .cap_rx=GMAC_COE_RX_ICMP6, .cap_full=GMAC_COE_TX_ICMP6,
++  .cap_pay=GMAC_COE_TX_ICMP6 },
++{ .name="v6-hbh",    .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_UDP,
++  .extn=1, .ext={IPPROTO_HOPOPTS},
++  .cap_rx=GMAC_COE_RX_V6_EXT, .cap_full=GMAC_COE_TX_FULL_EXT,
++  .cap_pay=GMAC_COE_TX_PAY_EXT },
++{ .name="v6-dst",    .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_UDP,
++  .extn=1, .ext={IPPROTO_DSTOPTS},
++  .cap_rx=GMAC_COE_RX_V6_EXT, .cap_full=GMAC_COE_TX_FULL_EXT,
++  .cap_pay=GMAC_COE_TX_PAY_EXT },
++{ .name="v6-rth",    .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_UDP,
++  .extn=1, .ext={IPPROTO_ROUTING},
++  .cap_rx=GMAC_COE_RX_V6_EXT, .cap_full=GMAC_COE_TX_FULL_EXT,
++  .cap_pay=GMAC_COE_TX_PAY_EXT },
++{ .name="v6-hbh-dst",.etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_UDP,
++  .extn=2, .ext={IPPROTO_HOPOPTS, IPPROTO_DSTOPTS},
++  .cap_rx=GMAC_COE_RX_V6_EXT, .cap_full=GMAC_COE_TX_FULL_EXT,
++  .cap_pay=GMAC_COE_TX_PAY_EXT },
++{ .name="v6-frag",   .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_UDP,
++  .extn=1, .ext={IPPROTO_FRAGMENT}, .bypass=1 },
++{ .name="v6-ah",     .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_UDP,
++  .extn=1, .ext={IPPROTO_AH}, .bypass=1 },
++{ .name="v6-esp",    .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_UDP,
++  .extn=1, .ext={IPPROTO_ESP}, .bypass=1 },
++{ .name="v6-nonext", .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_NONE, .bypass=1 },
++{ .name="1q-v4-udp", .etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_UDP, .vlan=1,
++  .cap_rx=GMAC_COE_RX_VLAN, .cap_full=GMAC_COE_TX_FULL_V4,
++  .cap_pay=GMAC_COE_TX_PAY_V4 },
++{ .name="1ad-v4-udp",.etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_UDP, .vlan=1, .ad=1,
++  .cap_rx=GMAC_COE_RX_VLAN },
++{ .name="qinq-v4",   .etype=ETH_P_IP,   .l3=L3_V4, .l4=L4_UDP, .vlan=2, .ad=1,
++  .bypass=1, .cap_rx=GMAC_COE_RX_QINQ },
++{ .name="1q-v6-udp", .etype=ETH_P_IPV6, .l3=L3_V6, .l4=L4_UDP, .vlan=1,
++  .cap_rx=GMAC_COE_RX_VLAN, .cap_full=GMAC_COE_TX_FULL_V6,
++  .cap_pay=GMAC_COE_TX_PAY_V6 },
++{ .name="arp",       .etype=ETH_P_ARP,  .l3=L3_NONE, .bypass=1,
++  .cap_full=GMAC_COE_TX_NONIP_SAFE },
++{ .name="lldp",      .etype=ETH_P_LLDP, .l3=L3_NONE, .bypass=1,
++  .cap_full=GMAC_COE_TX_NONIP_SAFE },
++};
++
++// Descriptor of the constructed frame
++struct gt_frame {
++	int len;
++	int csum_off;       // L4 checksum field, -1 if not
++	int ipcsum_off;     // IPv4 checksum field, -1
++	u16 good_l4, partial_l4, good_ip;
++};
++
++static void gt_build(u8 *b, const struct gt_case *c, struct gt_frame *f)
++{
++	const int plen = 8;
++	int p = 2 * ETH_ALEN, l3, l4, l3len, l4len = 0, i;
++	u8 proto = 0, nx;
++	u32 ps = 0;
++	u16 cs;
++
++	memset(b, 0, GT_BUF);
++	memset(f, 0, sizeof(*f));
++	f->csum_off = f->ipcsum_off = -1;
++
++	memset(b, 0xff, ETH_ALEN);
++	memcpy(b + ETH_ALEN, gmac_priv->netdev->dev_addr, ETH_ALEN);
++
++	if (c->vlan >= 1) {
++		be16(b + p, c->ad ? 0x88a8 : ETH_P_8021Q); p += 2;
++		be16(b + p, 100); p += 2;
++	}
++	if (c->vlan >= 2) {
++		be16(b + p, ETH_P_8021Q); p += 2;
++		be16(b + p, 200); p += 2;
++	}
++	be16(b + p, c->etype); p += 2;
++	l3 = p;
++
++	// non-IP: no checksum field
++	if (c->l3 == L3_NONE) {
++		if (c->etype == ETH_P_ARP) {
++			be16(b + l3, 1);    // HTYPE
++			be16(b + l3 + 2, ETH_P_IP); // PTYPE
++			b[l3 + 4] = 6; b[l3 + 5] = 4;
++			be16(b + l3 + 6, 1);    // OPER request
++			memcpy(b + l3 + 8, gmac_priv->netdev->dev_addr, ETH_ALEN);
++			be32(b + l3 + 14, 0x0A000001);
++			memset(b + l3 + 18, 0xff, ETH_ALEN);
++			be32(b + l3 + 24, 0x0A000002);
++			p = l3 + 28;
++		}
++		else {
++			memset(b + l3, 0x5A, 32);
++			p = l3 + 32;
++		}
++		f->len = max(p, ETH_ZLEN);
++		return;
++	}
++
++	// L4 select
++	switch (c->l4) {
++	case L4_UDP:    proto = IPPROTO_UDP;    l4len = 8; break;
++	case L4_TCP:    proto = IPPROTO_TCP;    l4len = 20 + c->tcpopt; break;
++	case L4_ICMP:   proto = IPPROTO_ICMP;   l4len = 8; break;
++	case L4_ICMP6:  proto = IPPROTO_ICMPV6; l4len = 8; break;
++	case L4_SCTP:   proto = IPPROTO_SCTP;   l4len = 12; break;
++	case L4_GRE:    proto = IPPROTO_GRE;    l4len = 4; break;
++	default:        proto = IPPROTO_NONE;   l4len = 0; break;
++	}
++
++	// L3
++	if (c->l3 == L3_V4) {
++		l3len = 20 + c->ipopt;
++		l4 = l3 + l3len;
++		b[l3] = 0x40 | (l3len / 4);
++		be16(b + l3 + 2, l3len + l4len + plen);
++		be16(b + l3 + 4, 0x1234);
++		if (c->frag == 1)
++			be16(b + l3 + 6, IP_MF);
++		else if (c->frag == 2)
++			be16(b + l3 + 6, 1);    // offset 8, MF=0
++		b[l3 + 8] = 64;
++		b[l3 + 9] = proto;
++		be32(b + l3 + 12, 0x0A000001);
++		be32(b + l3 + 16, 0x0A000002);
++		if (c->ipopt)
++			memset(b + l3 + 20, 0x01, c->ipopt);    // NOP
++		f->ipcsum_off = l3 + 10;
++		f->good_ip = cs_fin(cs_add(0, b + l3, l3len));
++		be16(b + f->ipcsum_off, f->good_ip);
++	}
++	else {
++		int extb = 0;
++
++		l3len = 40;
++		b[l3] = 0x60;
++		b[l3 + 7] = 64;
++		b[l3 + 8] = 0xfd; b[l3 + 23] = 1;   // fd00::1
++		b[l3 + 24] = 0xfd; b[l3 + 39] = 2;  // fd00::2
++		nx = proto;
++		for (i = 0; i < c->extn; i++) {
++			u8 *e = b + l3 + 40 + extb;
++			u8 t = c->ext[i];
++
++			e[0] = (i + 1 < c->extn) ? c->ext[i + 1] : proto;
++			if (t == IPPROTO_FRAGMENT) {
++				be16(e + 2, 0x0001);    // offset 0, M=1
++				be32(e + 4, 0x12345678);
++			}
++			else if (t == IPPROTO_AH) {
++				e[1] = 0;   // (0+2)*4 = 8 bytes
++			}
++			else {
++				e[1] = 0;   // hdrlen 0 -> 8 bytes
++				e[2] = 1; e[3] = 4; // PadN(4)
++			}
++			nx = t;
++			extb += 8;
++		}
++		b[l3 + 6] = c->extn ? c->ext[0] : proto;
++		(void)nx;
++		l4 = l3 + 40 + extb;
++		be16(b + l3 + 4, extb + l4len + plen);
++	}
++
++	if (l4len)
++		memset(b + l4 + l4len, 0xA5, plen);
++
++	// L4
++	switch (c->l4) {
++	case L4_UDP:
++		be16(b + l4, 1000);
++		be16(b + l4 + 2, 2000);
++		be16(b + l4 + 4, l4len + plen);
++		f->csum_off = l4 + 6;
++		break;
++	case L4_TCP:
++		be16(b + l4, 1000);
++		be16(b + l4 + 2, 2000);
++		be32(b + l4 + 4, 0x11223344);
++		b[l4 + 12] = (u8)((l4len / 4) << 4);
++		b[l4 + 13] = 0x18;  // PSH|ACK
++		be16(b + l4 + 14, 8192);
++		if (c->tcpopt) {    // NOP-alignment
++			memset(b + l4 + 20, 0x01, c->tcpopt);
++		}
++		f->csum_off = l4 + 16;
++		break;
++	case L4_ICMP:
++	case L4_ICMP6:
++		b[l4] = (c->l4 == L4_ICMP6) ? 128 : 8;
++		be16(b + l4 + 4, 1);
++		be16(b + l4 + 6, 1);
++		f->csum_off = l4 + 2;
++		break;
++	case L4_SCTP:
++		be16(b + l4, 1000);
++		be16(b + l4 + 2, 2000);
++		be32(b + l4 + 4, 0x11223344);   // vtag
++		f->csum_off = l4 + 8;   // CRC32c, not one's compl
++		break;
++	default:
++		break;  // GRE/NONE: no checksum
++	}
++
++	// pseudoheader
++	if (c->l3 == L3_V6) {
++		if (l4len) {
++			ps = cs_add(ps, b + l3 + 8, 16);
++			ps = cs_add(ps, b + l3 + 24, 16);
++			ps += (u32)(l4len + plen);  // upper-layer length, without ext
++			ps += proto;    // 3 zeroes + next header
++		}
++	}
++	else if (c->l4 == L4_UDP || c->l4 == L4_TCP) {
++		ps = cs_add(ps, b + l3 + 12, 4);
++		ps = cs_add(ps, b + l3 + 16, 4);
++		ps += proto;
++		ps += (u32)(l4len + plen);
++	}
++	f->partial_l4 = cs_raw(ps);
++
++	if (f->csum_off >= 0 && l4len) {
++		cs = cs_fin(cs_add(ps, b + l4, l4len + plen));
++		if (!cs && c->l4 == L4_UDP)
++			cs = 0xFFFF;
++		f->good_l4 = cs;
++		be16(b + f->csum_off, cs);
++	}
++
++	f->len = max(l4 + l4len + plen, ETH_ZLEN);
++}
++
++// One frame via a ring consisting of a single descriptor.
++// Returns RDES0; ~0 indicates a timeout.
++static u32 gt_one(gmac_dma_desc_t *tx, dma_addr_t txp,
++	gmac_dma_desc_t *rx, dma_addr_t rxp,
++	dma_addr_t txbp, dma_addr_t rxbp,
++	int frame_len, u32 cic)
++{
++	u32 tries, st;
++
++	rx->status  = 0;
++	rx->buffer1 = rxbp;
++	rx->buffer2 = 0;
++	rx->length  = ((u32)GT_BUF << RDES1_RBS1_BIT)
++		| (1UL << RDES1_RER_BIT)
++		| (1UL << RDES1_DIC_BIT);
++	wmb();
++	rx->status  = (1UL << RDES0_OWN_BIT);
++
++	tx->status  = 0;
++	tx->buffer1 = txbp;
++	tx->buffer2 = 0;
++	tx->length  = ((u32)frame_len << TDES1_TBS1_BIT)
++		| (1UL << TDES1_FS_BIT) | (1UL << TDES1_LS_BIT)
++		| (1UL << TDES1_TER_BIT)
++		 | (cic << TDES1_CIC_BIT);
++	wmb();
++
++	dma_reg_write(DMA_RX_DESC_ADR_REG, rxp);
++	dma_reg_write(DMA_TX_DESC_ADR_REG, txp);
++	dma_reg_set_mask(DMA_OP_MODE_REG, (1UL << DMA_OP_MODE_SR_BIT));
++	dma_reg_set_mask(DMA_OP_MODE_REG, (1UL << DMA_OP_MODE_ST_BIT));
++	wmb();
++	tx->status = (1UL << TDES0_OWN_BIT);
++	wmb();
++	dma_reg_write(DMA_RX_POLL_REG, 0);
++	dma_reg_write(DMA_TX_POLL_REG, 0);
++
++	tries = GT_POLL;
++	while ((rx->status & (1UL << RDES0_OWN_BIT)) && --tries)
++		udelay(10);
++	rmb();
++	st = rx->status;
++
++	dma_reg_clear_mask(DMA_OP_MODE_REG,
++		(1UL << DMA_OP_MODE_ST_BIT) | (1UL << DMA_OP_MODE_SR_BIT));
++
++	return tries ? st : ~0u;
++}
++
++enum { SH_RX_OK, SH_RX_BAD_L4, SH_RX_BAD_IP, SH_TX_FULL,
++	SH_TX_PAY, SH_TX_HDR, SH_NMODES };
++
++static u32 gt_shot(int mode, u8 *txb, const struct gt_frame *f,
++	gmac_dma_desc_t *tx, dma_addr_t txp,
++	gmac_dma_desc_t *rx, dma_addr_t rxp,
++	dma_addr_t txbp, dma_addr_t rxbp)
++{
++	u32 cic = TDES1_CIC_NONE;
++	u16 bad;
++
++	switch (mode) {
++	case SH_RX_OK:
++		break;  // the frame already contains the correct amounts
++	case SH_RX_BAD_L4:
++		bad = f->good_l4 ^ 0xFFFF;
++		if (!bad)
++			bad = 0x1234;
++		be16(txb + f->csum_off, bad);
++		break;
++	case SH_RX_BAD_IP:
++		be16(txb + f->ipcsum_off, f->good_ip ^ 0xFFFF);
++		break;
++	case SH_TX_FULL:
++		if (f->csum_off >= 0)
++			be16(txb + f->csum_off, 0);
++		if (f->ipcsum_off >= 0)
++			be16(txb + f->ipcsum_off, 0);
++		cic = TDES1_CIC_FULL;
++		break;
++	case SH_TX_PAY:
++		be16(txb + f->csum_off, f->partial_l4);
++		cic = TDES1_CIC_PAYLOAD;
++		break;
++	case SH_TX_HDR:
++		be16(txb + f->ipcsum_off, 0);
++		cic = TDES1_CIC_HDR;
++		break;
++	}
++	return gt_one(tx, txp, rx, rxp, txbp, rxbp, f->len, cic);
++}
++
++// TX succeded: no unnecessary changes, and all the totals are now correct
++static bool gt_tx_ok(const u8 *sent, const u8 *got,
++	const struct gt_frame *f, u32 st, u32 err)
++{
++	int i;
++
++	if (st == ~0u || (st & err))
++		return false;
++	for (i = 0; i < f->len; i++) {
++		if (f->csum_off >= 0 &&
++		    (i == f->csum_off || i == f->csum_off + 1))
++			continue;
++		if (f->ipcsum_off >= 0 &&
++		    (i == f->ipcsum_off || i == f->ipcsum_off + 1))
++			continue;
++		if (got[i] != sent[i])
++			return false;
++	}
++	if (f->csum_off >= 0 && rd16(got + f->csum_off) != f->good_l4)
++		return false;
++	if (f->ipcsum_off >= 0 && rd16(got + f->ipcsum_off) != f->good_ip)
++		return false;
++	return true;
++}
++
++// Stop the DMA and reclaim its descriptors/buffers BEFORE freeing them:
++// in the event of a timeout, an Rx descriptor remains with OWN=1, and without an SWR (software reset),
++// the controller might continue writing into memory that has already been freed
++static void gt_teardown(u32 saved_mac)
++{
++	u32 tries = 1000;
++
++	dma_reg_clear_mask(DMA_OP_MODE_REG,
++		(1UL << DMA_OP_MODE_ST_BIT) | (1UL << DMA_OP_MODE_SR_BIT));
++	dma_reg_write(DMA_INT_ENABLE_REG, 0);
++	dma_reg_write(DMA_TX_DESC_ADR_REG, 0);
++	dma_reg_write(DMA_RX_DESC_ADR_REG, 0);
++
++	dma_reg_write(DMA_BUS_MODE_REG, 1UL << DMA_BUS_MODE_SWR_BIT);
++	wmb();
++	while ((dma_reg_read(DMA_BUS_MODE_REG) & (1UL << DMA_BUS_MODE_SWR_BIT)) && --tries)
++		udelay(10);
++
++	mac_reg_write(MAC_CONFIG_REG, saved_mac);
++	mac_reg_write(MAC_FRAME_FILTER_REG, 0);
++	dma_reg_write(DMA_STATUS_REG, ~0UL);
++}
++
++int gmac_coe_selftest(struct net_device *netdev,
++	void (*phy_loopback_on)(void),
++	void (*phy_loopback_off)(void),
++	u32 *caps_out)
++{
++	struct device *dev = &netdev->dev;
++	const u32 err = (1UL << RDES0_PCE_BIT) | (1UL << RDES0_IPC_BIT)
++		| (1UL << RDES0_ES_BIT);
++	gmac_dma_desc_t *rx = NULL, *tx = NULL;
++	dma_addr_t rxp, txp, rxbp, txbp;
++	u8 *rxb = NULL, *txb = NULL;
++	u32 caps = 0, saved_mac = 0, tries;
++	int ret = -1, idx;
++
++	if (caps_out)
++		*caps_out = 0;
++
++	rx  = dma_alloc_coherent(dev, sizeof(*rx), &rxp, GFP_KERNEL);
++	tx  = dma_alloc_coherent(dev, sizeof(*tx), &txp, GFP_KERNEL);
++	rxb = dma_alloc_coherent(dev, GT_BUF, &rxbp, GFP_KERNEL);
++	txb = dma_alloc_coherent(dev, GT_BUF, &txbp, GFP_KERNEL);
++	if (!rx || !tx || !rxb || !txb) {
++		dev_warn(dev, "COE test: no memory, skipped\n");
++		goto out;
++	}
++
++	dev_info(dev, "COE test: MAC ver=%02x vend=%02x HW_FEATURE=%08x DEBUG=%08x\n",
++		mac_reg_read(MAC_VERSION_REG) & 0xff,
++		(mac_reg_read(MAC_VERSION_REG) >> 8) & 0xff,
++		dma_reg_read(DMA_HW_FEATURE_REG),
++		mac_reg_read(MAC_DEBUG_REG));
++
++	if (phy_loopback_on)
++		phy_loopback_on();
++
++	dma_reg_write(DMA_BUS_MODE_REG, 1UL << DMA_BUS_MODE_SWR_BIT);
++	wmb();
++	tries = 1000;
++	while ((dma_reg_read(DMA_BUS_MODE_REG) & (1UL << DMA_BUS_MODE_SWR_BIT)) && --tries)
++		udelay(10);
++	if (!tries) {
++		dev_warn(dev, "COE test: DMA soft reset timeout (no PHY clocks?)\n");
++		if (phy_loopback_off)
++			phy_loopback_off();
++		goto out;
++	}
++
++	// The test must not wake up either the ARM or the already running LEON
++	dma_reg_write(DMA_INT_ENABLE_REG, 0);
++	dma_reg_write(DMA_STATUS_REG, ~0UL);
++
++	saved_mac = mac_reg_read(MAC_CONFIG_REG);
++	mac_reg_write(MAC_CONFIG_REG,
++		(1UL << MAC_CONFIG_TE_BIT) | (1UL << MAC_CONFIG_RE_BIT) |
++		(1UL << MAC_CONFIG_DM_BIT) | (1UL << MAC_CONFIG_IPC_BIT) |
++		(1UL << MAC_CONFIG_LM_BIT));
++	mac_reg_write(MAC_FRAME_FILTER_REG, 1UL << MAC_FRAME_FILTER_PR_BIT);
++
++	dma_reg_write(DMA_BUS_MODE_REG,
++		(1UL << DMA_BUS_MODE_FB_BIT)
++			| ((u32)GT_PBL << DMA_BUS_MODE_PBL_BIT)
++			| (1UL << DMA_BUS_MODE_DA_BIT));
++	dma_reg_write(DMA_OP_MODE_REG,
++		(1UL << DMA_OP_MODE_SF_BIT) | (1UL << DMA_OP_MODE_RSF_BIT) |
++		(1UL << DMA_OP_MODE_DT_BIT));
++
++	// The loop doesn't start instantly - the first frame is lost
++	msleep(50);
++	{
++		struct gt_frame w;
++
++		gt_build(txb, &gt_cases[0], &w);
++		(void)gt_one(tx, txp, rx, rxp, txbp, rxbp, w.len, TDES1_CIC_NONE);
++	}
++
++	for (idx = 0; idx < (int)ARRAY_SIZE(gt_cases); idx++) {
++		const struct gt_case *c = &gt_cases[idx];
++		struct gt_frame f;
++		u32 st[SH_NMODES];
++		bool txok[3] = { false, false, false };
++		bool rx_ok = false, ipc_ok = false;
++		int m;
++
++		gt_build(txb, c, &f);
++
++		for (m = 0; m < SH_NMODES; m++) {
++			int t;
++
++			st[m] = ~0u;
++			if (f.csum_off < 0 && (m == SH_RX_BAD_L4 || m == SH_TX_PAY))
++				continue;
++			if (f.ipcsum_off < 0 && (m == SH_RX_BAD_IP || m == SH_TX_HDR))
++				continue;
++			for (t = 0; t < GT_TRIES && st[m] == ~0u; t++) {
++				gt_build(txb, c, &f);
++				st[m] = gt_shot(m, txb, &f, tx, txp, rx, rxp, txbp, rxbp);
++				if (st[m] != ~0u && m >= SH_TX_FULL)
++					txok[m - SH_TX_FULL] =
++						gt_tx_ok(txb, rxb, &f, st[m], err);
++			}
++		}
++
++		// RX: valid is clean, corrupted is marked or discarded
++		if (!c->bypass && f.csum_off >= 0
++			&& st[SH_RX_OK] != ~0u && !(st[SH_RX_OK] & err)
++			&& (st[SH_RX_BAD_L4] == ~0u || (st[SH_RX_BAD_L4] & err)))
++		{
++			rx_ok = true;
++		}
++
++		// IPC is reported separately from PCE (the IPv4 header checksum)
++		if (st[SH_RX_BAD_IP] != ~0u
++			&& (st[SH_RX_BAD_IP] & (1UL << RDES0_IPC_BIT))
++			&& !(st[SH_RX_BAD_IP] & (1UL << RDES0_PCE_BIT)))
++		{
++			ipc_ok = true;
++		}
++
++		if (rx_ok)
++			caps |= c->cap_rx;
++		if (ipc_ok)
++			caps |= GMAC_COE_IPC_REPORTS;
++		if (txok[0])
++			caps |= c->cap_full;
++		if (txok[1])
++			caps |= c->cap_pay;
++		if (txok[2])
++			caps |= c->cap_hdr;
++
++		// Bypass is confirmed if the checksum is not marked as corrupt (RX)
++		// and/or the checksum has not been written (TX). Separately: for the fragment,
++		// IPv6 reception is bypassed, but TX is still counts
++		if (c->bypass) {
++			if (f.csum_off >= 0 && st[SH_RX_OK] != ~0UL
++				&& st[SH_RX_BAD_L4] != ~0UL
++				&& !(st[SH_RX_OK] & err) && !(st[SH_RX_BAD_L4] & err))
++			{
++				caps |= GMAC_COE_RX_FRAG_BYPASS;
++			}
++			if (f.csum_off >= 0 && st[SH_TX_FULL] != ~0UL && !txok[0])
++				caps |= GMAC_COE_TX_FRAG_BYPASS;
++		}
++
++		dev_info(dev, "COE %-12s RXok=%08x bl4=%08x bip=%08x rx=%s | TX full=%s pay=%s hdr=%s%s\n",
++			c->name, st[SH_RX_OK], st[SH_RX_BAD_L4], st[SH_RX_BAD_IP],
++			rx_ok ? "OK" : (c->bypass ? "byp" : "-"),
++			f.csum_off < 0 ? (txok[0] ? "safe" : "CORRUPT")
++				: (txok[0] ? "ok" : (c->bypass ? "byp" : "no")),
++			f.csum_off < 0 ? "n/a"
++				: (txok[1] ? "ok" : (c->bypass ? "byp" : "no")),
++			f.ipcsum_off < 0 ? "n/a"
++				: (txok[2] ? "ok" : (c->bypass ? "byp" : "no")),
++			c->bypass ? " [bypass]" : "");
++	}
++
++	gt_teardown(saved_mac);
++	if (phy_loopback_off)
++		phy_loopback_off();
++
++	dev_info(dev, "COE caps=%08x\n", caps);
++	dev_info(dev, "COE RX : v4=%d v6=%d v6ext=%d v4opt=%d icmp4=%d icmp6=%d vlan=%d qinq=%d ipc_sep=%d\n",
++		!!(caps & GMAC_COE_RX_V4), !!(caps & GMAC_COE_RX_V6),
++		!!(caps & GMAC_COE_RX_V6_EXT), !!(caps & GMAC_COE_RX_V4OPT),
++		!!(caps & GMAC_COE_RX_ICMP4), !!(caps & GMAC_COE_RX_ICMP6),
++		!!(caps & GMAC_COE_RX_VLAN), !!(caps & GMAC_COE_RX_QINQ),
++		!!(caps & GMAC_COE_IPC_REPORTS));
++	dev_info(dev, "COE TX : FULL v4=%d v6=%d ext=%d | PAY v4=%d v6=%d ext=%d | HDR v4=%d | icmp4=%d icmp6=%d | nonIP_safe=%d\n",
++		!!(caps & GMAC_COE_TX_FULL_V4), !!(caps & GMAC_COE_TX_FULL_V6),
++		!!(caps & GMAC_COE_TX_FULL_EXT), !!(caps & GMAC_COE_TX_PAY_V4),
++		!!(caps & GMAC_COE_TX_PAY_V6), !!(caps & GMAC_COE_TX_PAY_EXT),
++		!!(caps & GMAC_COE_TX_HDR_V4), !!(caps & GMAC_COE_TX_ICMP4),
++		!!(caps & GMAC_COE_TX_ICMP6), !!(caps & GMAC_COE_TX_NONIP_SAFE));
++	dev_info(dev, "COE bypass: rx_frag=%d tx_frag=%d\n",
++		!!(caps & GMAC_COE_RX_FRAG_BYPASS),
++		!!(caps & GMAC_COE_TX_FRAG_BYPASS));
++
++	if (caps & (GMAC_COE_RX_V4 | GMAC_COE_RX_V6
++		| GMAC_COE_TX_FULL_V4 | GMAC_COE_TX_FULL_V6))
++	{
++		ret = 1;
++	}
++	else if (!caps)
++		ret = 0;
++
++	if (caps_out)
++		*caps_out = caps;
++
++out:
++	if (rx)  dma_free_coherent(dev, sizeof(*rx), rx, rxp);
++	if (tx)  dma_free_coherent(dev, sizeof(*tx), tx, txp);
++	if (rxb) dma_free_coherent(dev, GT_BUF, rxb, rxbp);
++	if (txb) dma_free_coherent(dev, GT_BUF, txb, txbp);
++	return ret;
++}
+diff -ruN a/drivers/net/ethernet/synopsys/gmac/gmac-test.h b/drivers/net/ethernet/synopsys/gmac/gmac-test.h
+--- a/drivers/net/ethernet/synopsys/gmac/gmac-test.h	1970-01-01 03:00:00.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/gmac-test.h	2026-12-14 00:17:23.000000000 +0300
+@@ -0,0 +1,43 @@
++/**
++ * gmac-test.h — COE selftest (RX + TX) GMAC OX810
++ */
++
++#ifndef GMAC_TEST_H
++#define GMAC_TEST_H
++
++struct net_device;
++
++// Bits of features that the test reveals
++enum {
++	GMAC_COE_RX_V4          = 1UL << 0,
++	GMAC_COE_RX_V6          = 1UL << 1,
++	GMAC_COE_RX_V6_EXT      = 1UL << 2,
++	GMAC_COE_RX_ICMP4       = 1UL << 3,
++	GMAC_COE_RX_ICMP6       = 1UL << 4,
++	GMAC_COE_RX_VLAN        = 1UL << 5,
++	GMAC_COE_RX_V4OPT       = 1UL << 6,
++	GMAC_COE_RX_QINQ        = 1UL << 7,
++	GMAC_COE_TX_FULL_V4     = 1UL << 8,
++	GMAC_COE_TX_FULL_V6     = 1UL << 9,
++	GMAC_COE_TX_FULL_EXT    = 1UL << 10,
++	GMAC_COE_TX_PAY_V4      = 1UL << 11,
++	GMAC_COE_TX_PAY_V6      = 1UL << 12,
++	GMAC_COE_TX_PAY_EXT     = 1UL << 13,
++	GMAC_COE_TX_HDR_V4      = 1UL << 14,
++	GMAC_COE_TX_ICMP4       = 1UL << 15,
++	GMAC_COE_TX_ICMP6       = 1UL << 16,
++	GMAC_COE_TX_NONIP_SAFE  = 1UL << 17,
++	GMAC_COE_RX_FRAG_BYPASS = 1UL << 18,
++	GMAC_COE_TX_FRAG_BYPASS = 1UL << 19,
++	GMAC_COE_IPC_REPORTS    = 1UL << 20,    // IPC separate from PCE
++};
++
++// 1 = COE works, 0 = does not work, -1 = test is not indicative. 
++// phy_loopback_on/off - do_pre_reset_actions/do_post_reset_actions from 
++// gmac-napi.c
++int gmac_coe_selftest(struct net_device *netdev,
++	void (*phy_loopback_on)(void),
++	void (*phy_loopback_off)(void),
++	u32 *caps_out);
++
++#endif // GMAC_TEST_H
 diff -ruN a/drivers/net/ethernet/synopsys/gmac/Kconfig b/drivers/net/ethernet/synopsys/gmac/Kconfig
 --- a/drivers/net/ethernet/synopsys/gmac/Kconfig	1970-01-01 03:00:00.000000000 +0300
 +++ b/drivers/net/ethernet/synopsys/gmac/Kconfig	2026-12-03 15:14:45.000000000 +0300
@@ -23482,15 +24655,15 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/Kconfig b/drivers/net/ethernet/sy
 +		framework for PHY interaction and simplifies the driver code.
 diff -ruN a/drivers/net/ethernet/synopsys/gmac/leon-gmac-copro-firmware.h b/drivers/net/ethernet/synopsys/gmac/leon-gmac-copro-firmware.h
 --- a/drivers/net/ethernet/synopsys/gmac/leon-gmac-copro-firmware.h	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/leon-gmac-copro-firmware.h	2026-12-07 15:11:54.000000000 +0300
-@@ -0,0 +1,499 @@
++++ b/drivers/net/ethernet/synopsys/gmac/leon-gmac-copro-firmware.h	2026-12-14 01:22:25.000000000 +0300
+@@ -0,0 +1,556 @@
 +static const s8 leon_gmac_copro_srec[] =
 +"S01B0000676D61635F636F70726F5F6669726D776172652E7372656333\n"
 +"S3159801C00081D82000821020C081884000819000004C\n"
 +"S3159801C01003116C0082106014213FC040A014200FB8\n"
 +"S3159801C020E02040004000000201000000BC2BE7FF21\n"
-+"S3159801C0308198001E9C27A0408E1000008C1000004D\n"
-+"S3159801C04040000444010000000000000000000000C8\n"
++"S3159801C0308198001E9C27A0408E1000004000043075\n"
++"S3159801C0400100000000000000000000000000000050\n"
 +"S3159801C0500000000000000000000000000000000041\n"
 +"S3159801C0600000000000000000000000000000000031\n"
 +"S3159801C0700000000000000000000000000000000021\n"
@@ -23506,11 +24679,11 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/leon-gmac-copro-firmware.h b/driv
 +"S3159801C1109C27A040A1480000A7400000E023A0006A\n"
 +"S3159801C120E623A004C223A008C423A00CC623A0100A\n"
 +"S3159801C130C823A014CA23A018CC23A01C9C23A040D2\n"
-+"S3159801C140400001CE010000009C03A040E003A0003E\n"
++"S3159801C140400001D8010000009C03A040E003A00034\n"
 +"S3159801C150E603A004C203A008C403A00CC603A0105A\n"
 +"S3159801C160C803A014CA03A018CC03A01C818000138D\n"
-+"S3159801C1708188001081C4400081CC80000526007713\n"
-+"S3159801C1808410A2F8C600A0540300003F821063FFF2\n"
++"S3159801C1708188001081C4400081CC80000526007812\n"
++"S3159801C1808410A280C600A0540300003F821063FF6A\n"
 +"S3159801C19080A0C00128800002C200A054C600A05405\n"
 +"S3159801C1A08620C001C620A054C600A05880A0E03FB2\n"
 +"S3159801C1B01880003801000000C800A058C600A05891\n"
@@ -23523,7 +24696,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/leon-gmac-copro-firmware.h b/driv
 +"S3159801C22082104005C800A0648B29201CC600A06412\n"
 +"S3159801C2308620C004C620A06482104005C222000050\n"
 +"S3159801C2408143C000C2000000C212201282087FFCFE\n"
-+"S3159801C250C2322012C200A050C600A0488200607C5B\n"
++"S3159801C250C2322012C200A050C600A0488200608057\n"
 +"S3159801C26080A0400322800029C200A044C220A05089\n"
 +"S3159801C2708143C000C2000000031140000500008000\n"
 +"S3159801C28082106050C420400081C3E008010000007C\n"
@@ -23537,8 +24710,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/leon-gmac-copro-firmware.h b/driv
 +"S3159801C30010BFFFCB8810200FC220A0508143C000D8\n"
 +"S3159801C310C2000000031140000500008082106050A1\n"
 +"S3159801C320C420400081C3E00801000000F83BA0301A\n"
-+"S3159801C330FE23A03CF43BA0289C03BFA03B26007794\n"
-+"S3159801C340BA1762F8F8076070C207607480A700018F\n"
++"S3159801C330FE23A03CF43BA0289C03BFA03B26007893\n"
++"S3159801C340BA176280F8076070C207607480A7000107\n"
 +"S3159801C35002800071BE10000FC207200C808860020F\n"
 +"S3159801C360028000678A102000901020003500002076\n"
 +"S3159801C3701080002537100000CC0760548808E7FF25\n"
@@ -23546,8 +24719,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/leon-gmac-copro-firmware.h b/driv
 +"S3159801C39001000000C60760588600E001C62760586C\n"
 +"S3159801C3A08530A003C60760648408A00F84008003C3\n"
 +"S3159801C3B0C4276064C407200C8088A0010280000904\n"
-+"S3159801C3C001000000C2072008C407607CC4207FFCD6\n"
-+"S3159801C3D0C4072008C20760708400BFFCC427607C2C\n"
++"S3159801C3C001000000C2072008C407607CC4207FFAD8\n"
++"S3159801C3D0C4072008C20760708400BFFAC427607C2E\n"
 +"S3159801C3E0D007200CC407607480A080010280002DBC\n"
 +"S3159801C3F0900A3FFCC400600C8088A0020280002D40\n"
 +"S3159801C400B8100001C207000080A0600006800029CC\n"
@@ -23570,8 +24743,8 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/leon-gmac-copro-firmware.h b/driv
 +"S3159801C5109C03A060C207607880A0600012BFFF8F5D\n"
 +"S3159801C520F41BA088F81BA0909E10001FFE03A09CE8\n"
 +"S3159801C53081C3E0089C03A060F83BA030FE23A03C91\n"
-+"S3159801C5403B2600779C03BFA0BE10000FB8102002AF\n"
-+"S3159801C550BA1762F8C207607880A060001280000757\n"
++"S3159801C5403B2600789C03BFA0BE10000FB8102002AE\n"
++"S3159801C550BA176280C207607880A0600012800007CF\n"
 +"S3159801C56001000000C2076074C200400080A060000C\n"
 +"S3159801C57036800031F81BA090C207603880A0600011\n"
 +"S3159801C58022800023F81BA090C207603C80A060001F\n"
@@ -23586,406 +24759,463 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/leon-gmac-copro-firmware.h b/driv
 +"S3159801C6109E10001FFE03A09C81C3E0089C03A060A6\n"
 +"S3159801C620C407607880A0A00012BFFFE50100000052\n"
 +"S3159801C63030BFFFC9901020019E10001FFE03A09CD9\n"
-+"S3159801C64081C3E0089C03A060E43BA008F83BA030B6\n"
-+"S3159801C650EC3BA018F03BA020F43BA028FC3BA0386B\n"
-+"S3159801C660E03B8000E83BA0102F2600779C03BF98FB\n"
-+"S3159801C6703727FFFF3939FFFFEC022008BE10000F5C\n"
-+"S3159801C680EA020000B0100008A6022014A40220585D\n"
-+"S3159801C690E2022004BA102000AE15E2F8B616E3FFBE\n"
-+"S3159801C6A0B81723FFE8148000C204C000BC1000111B\n"
-+"S3159801C6B0C223A0647FFFFFA13520800021080000D6\n"
-+"S3159801C6C080A22000028000313320000080A7A7FFB6\n"
-+"S3159801C6D0088000038810001E881027FFC405E0749F\n"
-+"S3159801C6E0C605E06C8200A01080A04003228000025B\n"
-+"S3159801C6F0C205E068C020A00CC600A0048608C01A2E\n"
-+"S3159801C7008610C004C620A004EC20A008C600A00488\n"
-+"S3159801C7108608C01BC620A004C225E074C605E07031\n"
-+"S3159801C7208218400380A0000182603FFFC225E0780D\n"
-+"S3159801C730C200A0048208401CC220A00480A7600001\n"
-+"S3159801C7400280001D01000000C200A00C8210600248\n"
-+"S3159801C750C220A00C8143C000C2000000C200800024\n"
-+"S3159801C76082104019C2208000BCA78004228000193B\n"
-+"S3159801C770AAA540117FFFFF71AC05800480A2200015\n"
-+"S3159801C78012BFFFD480A7A7FFE01BA068E41BA07087\n"
-+"S3159801C790E81BA078EC1BA080F01BA088F41BA09046\n"
-+"S3159801C7A0F81BA0989E10001FFC1BA0A081C3E0084F\n"
-+"S3159801C7B09C03A068C200A00482104010C220A00465\n"
-+"S3159801C7C0BCA7800412BFFFECBA100002AAA54011BB\n"
-+"S3159801C7D00280000801000000A92D2010A404A002DF\n"
-+"S3159801C7E0A3352010A604E00410BFFFAFEC03A064A4\n"
-+"S3159801C7F0C200A0040710000082104003C220A004C2\n"
-+"S3159801C800820E3FFCC600A00C82104003C220A00CE9\n"
-+"S3159801C810C207600C82106002C227600C8143C00077\n"
-+"S3159801C820C200000005200000C207400082104002A5\n"
-+"S3159801C830C22740008143C000C200000003101004C3\n"
-+"S3159801C84082106004C020400010BFFFD1E01BA06891\n"
-+"S3159801C8509801CE8C9801CBA89801CF149801CE5403\n"
-+"S3159801C8609801CBB89801CC3C9801CD7C9801CD38EC\n"
-+"S3159801C8709801CD089801CED0FE23A03CE03B8000DC\n"
-+"S3159801C880E43BA008E83BA010EC3BA018F03BA020A5\n"
-+"S3159801C890F43BA028F83BA030171150009C03BFB871\n"
-+"S3159801C8A0C802C00080A1200002800089BE10000F36\n"
-+"S3159801C8B0191010041F11400005260077333FFF9E7B\n"
-+"S3159801C8C0353FFF9F1307FFFF15260072901320141B\n"
-+"S3159801C8D08410A2F8B813E050B21663FEB416A3FFFB\n"
-+"S3159801C8E0B612E20C1B080000921263FF3B1000007F\n"
-+"S3159801C8F09412A050808921002280003C80892010C2\n"
-+"S3159801C900C20200008613201CC600C0008608C0011A\n"
-+"S3159801C9108288E0101280007E8C08E0408088E08052\n"
-+"S3159801C920128000EC8A103F7F80A1A0001280007FC0\n"
-+"S3159801C9308A103FBF030000608210C001C222000026\n"
-+"S3159801C9408143C000C20000008088E40112800084FF\n"
-+"S3159801C950821020028608C01A8088E0280280006723\n"
-+"S3159801C9608208E0028A1020028E1140078088E0082A\n"
-+"S3159801C970028000E080A06000328000028608FFFCF9\n"
-+"S3159801C9808A1320180D000008C20140008210400643\n"
-+"S3159801C990C2214000CA00A0808213E04C8610C005CF\n"
-+"S3159801C9A0C620A080C2004000808861003280000FB6\n"
-+"S3159801C9B080892010C200A08080A060002280000B90\n"
-+"S3159801C9C080892010C200A008C600A080C620400019\n"
-+"S3159801C9D08143C000C200000082102100C2270000D6\n"
-+"S3159801C9E0C020A08080892010228000188089240088\n"
-+"S3159801C9F0C026C000C200A08482006001C220A08423\n"
-+"S3159801CA00C200A08080A06000228000108089240046\n"
-+"S3159801CA108213E04CC2004000808861003280000B8E\n"
-+"S3159801CA2080892400C200A008C600A080C6204000C4\n"
-+"S3159801CA308143C000C200000082102100C227000075\n"
-+"S3159801CA40C020A080808924000280001D8613E04CB6\n"
-+"S3159801CA508213E054E000C000860C2003C6204000F3\n"
-+"S3159801CA60808C200132800041CA00A034808C20023B\n"
-+"S3159801CA7002800003821020018E104007C200A08018\n"
-+"S3159801CA8080A060000280000E8213E04CC200400034\n"
-+"S3159801CA90808861001280000A01000000C200A00887\n"
-+"S3159801CAA0C600A080C62040008143C000C200000095\n"
-+"S3159801CAB082102100C2270000C020A080C802C000B1\n"
-+"S3159801CAC080A1200012BFFF8D80892100E01BA0481C\n"
-+"S3159801CAD0E41BA050E81BA058EC1BA060F01BA068B3\n"
-+"S3159801CAE0F41BA070F81BA0789E10001FFE03A0846B\n"
-+"S3159801CAF081C3E0089C03A04880A0600002BFFFA6FE\n"
-+"S3159801CB000100000010BFFF9F8608FFFC8088E08027\n"
-+"S3159801CB10128000768A103F6F80A000068A602000F6\n"
-+"S3159801CB208A097FC08A017FEF8C13201CC20180007D\n"
-+"S3159801CB3082084005C2218000030000608210C0016E\n"
-+"S3159801CB40C22200008143C000C20000008088E4012F\n"
-+"S3159801CB5022BFFF828608C01A821020028E104007D3\n"
-+"S3159801CB6010BFFF7E8608C019C201400080A06000F0\n"
-+"S3159801CB7016BFFFBF23000040A41020018088400DF6\n"
-+"S3159801CB8012800025880160088C08400980A1A009B7\n"
-+"S3159801CB90188000478608401D8329A002C202800199\n"
-+"S3159801CBA081C0400001000000E600A03880A4E000A2\n"
-+"S3159801CBB0028000E90100000080A0E0000280003CAC\n"
-+"S3159801CBC001000000E42160048143C000C200000016\n"
-+"S3159801CBD08C11800DCC2140008143C000C200000019\n"
-+"S3159801CBE0C200A03080A0400422800002C800A02C78\n"
-+"S3159801CBF0C820A034E22700008A100004C201000070\n"
-+"S3159801CC0080A0600016BFFF9A8088400D02BFFFDFA3\n"
-+"S3159801CC1088016008C200A03080A0400422800005E7\n"
-+"S3159801CC20C800A02CC820A03410BFFFF58A100004B4\n"
-+"S3159801CC30C820A03410BFFFF28A100004C200A028B1\n"
-+"S3159801CC40F0004000F0208000F0006004F020A0047D\n"
-+"S3159801CC50F0006008F020A008F000600CF020A00C0D\n"
-+"S3159801CC60F0006010F020A010F0006014F020A014DD\n"
-+"S3159801CC70F0006018F020A018F000601CF020A01CAD\n"
-+"S3159801CC80F0006020F020A020C2006024C220A024D9\n"
-+"S3159801CC9003300000F000A02882008001C2262024DB\n"
-+"S3159801CCA080A0E00012BFFFC8010000008143C000C8\n"
-+"S3159801CCB0C2000000CC214000C200A03080A04004F0\n"
-+"S3159801CCC032BFFFDAC820A03410BFFFDAC800A02C03\n"
-+"S3159801CCD080A1A00022BFFF968C13201C821060C0F1\n"
-+"S3159801CCE010BFFF928A38000110BFFFFA82102010F8\n"
-+"S3159801CCF032BFFF248608FFFC0310100482106004DB\n"
-+"S3159801CD00C020400030BFFF2403101004B01023D078\n"
-+"S3159801CD1082106014F020400080A0E00012BFFFAAA4\n"
-+"S3159801CD20010000008143C000C2000000CC214000F0\n"
-+"S3159801CD3010BFFFE3C200A030C201600480A060006A\n"
-+"S3159801CD400310100482106018F000400022800069D8\n"
-+"S3159801CD50B00E3FFDB0162002F020400080A0E00002\n"
-+"S3159801CD6012BFFF99010000008143C000C200000074\n"
-+"S3159801CD70CC21400010BFFFD2C200A030E801600468\n"
-+"S3159801CD8080A5200022800005A810206480A5200196\n"
-+"S3159801CD9022800002A81023E8271010040300000837\n"
-+"S3159801CDA0B014E018EA060000822D4001C226000060\n"
-+"S3159801CDB0AA1020418214E004310000C3C02040002B\n"
-+"S3159801CDC0B016214010800004A614E014028000DCFD\n"
-+"S3159801CDD001000000C204C000833060148208600715\n"
-+"S3159801CDE0833540018088600122BFFFF9B0863FFFF5\n"
-+"S3159801CDF003101000C200400080A523E8028000B20B\n"
-+"S3159801CE0080A52064028000BE80A5200A228000AAFF\n"
-+"S3159801CE103100403031101000C2260000270000086A\n"
-+"S3159801CE200310100482106018F0004000B016001329\n"
-+"S3159801CE30F020400080A0E00012BFFF6301000000CF\n"
-+"S3159801CE408143C000C2000000CC21400010BFFF9C66\n"
-+"S3159801CE50C200A030F0016004031010048210601C17\n"
-+"S3159801CE60E6004000B02CC018F020400080A0E000F9\n"
-+"S3159801CE7012BFFF55010000008143C000C2000000A7\n"
-+"S3159801CE80CC21400010BFFF8EC200A030C200A0384E\n"
-+"S3159801CE9080A0600022BFFF4A80A0E000C200A03CAB\n"
-+"S3159801CEA080A0600032BFFF4680A0E000B01020014C\n"
-+"S3159801CEB0F020A03C8143C000C20000008E160007F6\n"
-+"S3159801CEC080A0E00012BFFF400100000030BFFF784C\n"
-+"S3159801CED0C201600480A060000310100082106018DF\n"
-+"S3159801CEE0F000400032BFFF9DB0162002B00E3FFD04\n"
-+"S3159801CEF0F020400080A0E00012BFFF33010000003F\n"
-+"S3159801CF008143C000C2000000CC21400010BFFF6CD5\n"
-+"S3159801CF10C200A030F0016004031010048210601C56\n"
-+"S3159801CF20E6004000B0160013F020400080A0E00013\n"
-+"S3159801CF3012BFFF25010000008143C000C200000016\n"
-+"S3159801CF40CC21400010BFFF5EC200A03010BFFF93F6\n"
-+"S3159801CF50A8102064C020A054C020A058C020A05C6E\n"
-+"S3159801CF60C020A060C020A064EA00A01CC200A00C4A\n"
-+"S3159801CF70E800A020EC00A010B12D2004C220A04406\n"
-+"S3159801CF80AE100018EC20A048B0054018C220A04C5D\n"
-+"S3159801CF90C220A050C020A088EA20A068EA20A070EC\n"
-+"S3159801CFA0EA20A07480A520000280000CF020A06CD5\n"
-+"S3159801CFB08210001529200000C0204000E820600456\n"
-+"S3159801CFC0C0206008C020600C8200601080A04018C4\n"
-+"S3159801CFD012BFFFFA01000000820540172900800060\n"
-+"S3159801CFE0F0007FF4B0160014F0207FF4C020A078EA\n"
-+"S3159801CFF08143C000C2000000031010048210601023\n"
-+"S3159801D000EA204000C020A07CE800A020EA00A014F5\n"
-+"S3159801D01080A52000AA05600402800011AA0D7FFC54\n"
-+"S3159801D020B01020001080000382100015820060A0C5\n"
-+"S3159801D030E6204000B006200180A5001812BFFFFC2B\n"
-+"S3159801D040A6100001A8053FFF832D200282004014F7\n"
-+"S3159801D05083286005A8004015AA0520A0E820A07C91\n"
-+"S3159801D060EA20A04003300000F000A0288200800149\n"
-+"S3159801D070C226202427000008031010048210601885\n"
-+"S3159801D080F0004000B0160013F02040008143C00024\n"
-+"S3159801D090C200000082102001C220A0388143C0003E\n"
-+"S3159801D0A0C200000080A0E00012BFFEC70100000088\n"
-+"S3159801D0B030BFFEFF822840183100402010BFFF562E\n"
-+"S3159801D0C082104018310040308228401831101000E3\n"
-+"S3159801D0D0C226000027000008031010048210601869\n"
-+"S3159801D0E0F0004000B0160013F020400080A0E00048\n"
-+"S3159801D0F012BFFEB50100000030BFFF52310040302B\n"
-+"S3159801D10082284018310000308210401831101000E2\n"
-+"S3159801D110C226000027000008031010048210601828\n"
-+"S3159801D120F0004000B0160013F020400080A0E00007\n"
-+"S3159801D13012BFFEA50100000030BFFF42C200A088C1\n"
-+"S3159801D14082106001C220A08810BFFF2B0310100027\n"
-+"S3159801D150E03B8000FC3BA038E43BA008E83BA010EC\n"
-+"S3159801D160EC3BA018F03BA020F43BA028F83BA0305C\n"
-+"S3159801D1709C03BF5003116C00053D4040821060141A\n"
-+"S3159801D1808410A00FC4204000092600770316007F5B\n"
-+"S3159801D190821063FCC2004000C4004000C42122F8FA\n"
-+"S3159801D1A0A01122F8C4006004C4242004C4006008B5\n"
-+"S3159801D1B0C4242008C400600CC424200CC400601048\n"
-+"S3159801D1C0C4242010C4006014C4242014C400601818\n"
-+"S3159801D1D0C4242018C400601CC424201CC4006020E8\n"
-+"S3159801D1E0C4242020C4006024C4242024C2242028D6\n"
-+"S3159801D1F00511500082103FFF8610A00CC220C00076\n"
-+"S3159801D2008610A10CC220C0008610A2088210204464\n"
-+"S3159801D210C220C0008A10261A8210A200CA20400095\n"
-+"S3159801D220C0242080C20122F8C0242038C224202C90\n"
-+"S3159801D230C2242034BE10000FC2042004C224203018\n"
-+"S3159801D240C024203C8143C000C2000000C024208431\n"
-+"S3159801D250030C50D382106147C224208C8348000066\n"
-+"S3159801D2608210602081884000821020108410A008C6\n"
-+"S3159801D270C220800082102400C220800082102100E2\n"
-+"S3159801D280C220800003114000841020038210606040\n"
-+"S3159801D290C4204000C200C00082106080C220C00035\n"
-+"S3159801D2A0252080000327FFFF2B060000821063FFCD\n"
-+"S3159801D2B0C223A0ACBA10000780A7600002BFFFFE88\n"
-+"S3159801D2C0010000008E29C01D808F6002128000F730\n"
-+"S3159801D2D001000000BA8F600102BFFFF7010000004C\n"
-+"S3159801D2E0C204203880A06000028000D501000000A9\n"
-+"S3159801D2F0C204203C80A06000128000D10100000089\n"
-+"S3159801D30031200000EE04204CC215E012808860029C\n"
-+"S3159801D310128000CB80886001028000C98410600267\n"
-+"S3159801D320C435E0128405E07CC604204880A08003B9\n"
-+"S3159801D33022800002C404204480886004028000D8B8\n"
-+"S3159801D340C424204CF605E008D615E00CDA15E00E53\n"
-+"S3159801D350C215E012872AE0108D2B60108730E010F5\n"
-+"S3159801D3608D31A010C40EC003828860089206C0034E\n"
-+"S3159801D3708C06C006128000D18530A004C815E0122B\n"
-+"S3159801D38088892010128000D38A10200880A0A004D2\n"
-+"S3159801D39022800003D80A6009D80A6006C204208848\n"
-+"S3159801D3A082106004C2242088980B20FF80A320064F\n"
-+"S3159801D3B0028000C20100000082100004881B20111F\n"
-+"S3159801D3C080A0000488603FFF892920038A10000401\n"
-+"S3159801D3D0F805C0009A0340058B2B6010B531601093\n"
-+"S3159801D3E080A7001A0A8000AE80A6A09C1880000328\n"
-+"S3159801D3F0B8102001B8102000808F2001128000A853\n"
-+"S3159801D40001000000F805E00480A6801C188000A49D\n"
-+"S3159801D41080A320061280000480A12013088000A012\n"
-+"S3159801D42001000000C023A09480A320060280025820\n"
-+"S3159801D4308A102000D415E01080A2A000128000075F\n"
-+"S3159801D44001000000C20420188600C00194A0C01AE9\n"
-+"S3159801D4502280000294102001C205C00082007FFF3D\n"
-+"S3159801D4608220401A828280012A8001C98810200070\n"
-+"S3159801D47081802000010000000100000001000000E9\n"
-+"S3159801D4808670400A8800FFFFEC05E004A806C01ADA\n"
-+"S3159801D490E823A098AC25801A80A0A00412800009E0\n"
-+"S3159801D4A09E102000F8126004832F2010B92F2008AF\n"
-+"S3159801D4B0833060188200401C832860109F3060106A\n"
-+"S3159801D4C08208A0FFF423A078C223A070C023A06C81\n"
-+"S3159801D4D0C023A060C023A080D633A086D223A0748F\n"
-+"S3159801D4E0CC23A090D823A07CCA23A09CD423A0881F\n"
-+"S3159801D4F0C623A0A8DE23A0A0C823A0A4DA23A08CC3\n"
-+"S3159801D5008210001AF205C000B2264001C203A08813\n"
-+"S3159801D51080A6400134800002B2100001C203A070B7\n"
-+"S3159801D52080A06004028001BD86100019C403A084FE\n"
-+"S3159801D530C203A08C8220400282007FD882064001D5\n"
-+"S3159801D540852860108530A01883286008820080019C\n"
-+"S3159801D550C403A074C230A004C203A07C80A0600654\n"
-+"S3159801D560028001D280A060111280000884066008AA\n"
-+"S3159801D5708328A0108528A00883306018820040026D\n"
-+"S3159801D580C403A090C230A004C204207C80A060008D\n"
-+"S3159801D59012800053B81020023080001DC204203C2E\n"
-+"S3159801D5A080A060001280001E010000008210000712\n"
-+"S3159801D5B0808860021280000F01000000C20420706A\n"
-+"S3159801D5C0C404207480A040020280016C010000000E\n"
-+"S3159801D5D0C400600C8088A002028000090100000046\n"
-+"S3159801D5E0C200400080A0600006800005010000008E\n"
-+"S3159801D5F08E29C01C7FFFFB4E01000000C204207CCF\n"
-+"S3159801D60080A060001280003601000000C204203814\n"
-+"S3159801D61080A0600012BFFFE201000000C20420381A\n"
-+"S3159801D62080A060000280000601000000C204203C30\n"
-+"S3159801D63080A0600022BFFF35EE04204CC204203C36\n"
-+"S3159801D64080A0600002BFFF1C8810240003115000BF\n"
-+"S3159801D6508410600CC820800007000008051010048B\n"
-+"S3159801D6608410A018CA00800086294003C62080002D\n"
-+"S3159801D67082106008C8204000C0242038C024203C6D\n"
-+"S3159801D6808143C000C200000003114000050001005B\n"
-+"S3159801D69082106050C420400030BFFF077FFFFBEB2C\n"
-+"S3159801D6A09010001730BFFFDE7FFFFB2101000000BD\n"
-+"S3159801D6B010BFFF0ABA8F6001C211A00C98102006FC\n"
-+"S3159801D6C0893060028809203C10BFFF428A10000405\n"
-+"S3159801D6D09810201110BFFF3F88102008DE04207C87\n"
-+"S3159801D6E0C204207CC2004000C224207CA203E0042C\n"
-+"S3159801D6F0821EC01180886003128001BE9A8EE00353\n"
-+"S3159801D7000280000EB810001A821020049A20400D4B\n"
-+"S3159801D71080A3401A388000029A10001A80A36000EC\n"
-+"S3159801D720028001DA80A36001C20EC000128000F95E\n"
-+"S3159801D730C22BE004B826800DB937200280A72000B5\n"
-+"S3159801D7402280000DB807000D8206C00DB92F200260\n"
-+"S3159801D7508624401B8A070001C4004000C420C001EA\n"
-+"S3159801D7608200600480A0400512BFFFFC0100000002\n"
-+"S3159801D770B807000D80A6801C088000579826801C43\n"
-+"S3159801D78082033FFF80A0600B088001B08206C01C0F\n"
-+"S3159801D7908403C01C861880018088E003128001AB3F\n"
-+"S3159801D7A09E23C01B80A3FFFC0880000386102001DE\n"
-+"S3159801D7B0861020008088E001028001A486103FFC33\n"
-+"S3159801D7C08620C0029A88E0030280000E8088E002D3\n"
-+"S3159801D7D0CA0EC01CCA2C401C028001A58A072001CA\n"
-+"S3159801D7E0C60EC005C62C400580A36003128001A20F\n"
-+"S3159801D7F086072002CA0EC003B8072003CA2C400325\n"
-+"S3159801D8008A00400D8400800D821000059E23000D2C\n"
-+"S3159801D8108400A0049A0BFFFC842080018A01400DA4\n"
-+"S3159801D820C6004000C62080018200600480A04005A1\n"
-+"S3159801D83032BFFFFDC600400080A3C00D02800026BE\n"
-+"S3159801D8408207000DC40EC001C42C400184006001FA\n"
-+"S3159801D85080A680020880002001000000C60EC00242\n"
-+"S3159801D860C62C40028400600280A680020880001AB5\n"
-+"S3159801D87001000000C60EC002C62C40028400600357\n"
-+"S3159801D88080A680020880001401000000C60EC0021E\n"
-+"S3159801D890C62C40028400600480A680020880000E8F\n"
-+"S3159801D8A001000000C60EC002C62C40028400600525\n"
-+"S3159801D8B080A680020880000882006006C60EC00213\n"
-+"S3159801D8C080A6800108800004C62C4002C40EC001BF\n"
-+"S3159801D8D0C42C40017FFFFB190100000080A22000A3\n"
-+"S3159801D8E002BFFF4F01000000F223A06CF8042074D8\n"
-+"S3159801D8F0C404206C8207201080A040022280000276\n"
-+"S3159801D900C2042068C027200CC4072004840880120A\n"
-+"S3159801D9108410801AC4272004E2272008C407200C03\n"
-+"S3159801D9208410A001C427200CC407200484108015F4\n"
-+"S3159801D930C4272004C603A0ACC40720048408800326\n"
-+"S3159801D940C4272004C2242074C4042070821840027B\n"
-+"S3159801D95080A0000182603FFFC2242078050800005C\n"
-+"S3159801D960C207200482104002C227200480A66000C4\n"
-+"S3159801D97032800007C203A060C20720040510000088\n"
-+"S3159801D98082104002C2272004C203A0608400600569\n"
-+"S3159801D9908528A0028605C0028200602CC623A06451\n"
-+"S3159801D9A0820040018605C00180A640161A80007A39\n"
-+"S3159801D9B0C623A068A2258019AC10001980A5A000DD\n"
-+"S3159801D9C002800082A6050019BC1000197FFFFADBB8\n"
-+"S3159801D9D00100000080A2200002BFFF1180A5A7FFC9\n"
-+"S3159801D9E00880000386100016861027FFC404207449\n"
-+"S3159801D9F0C804206C8200A01080A0400422800002F6\n"
-+"S3159801DA00C2042068C2242074C80420708218400475\n"
-+"S3159801DA1080A0000182603FFFC2242078C020A00C1C\n"
-+"S3159801DA20C200A0048208401282104003C220A004BA\n"
-+"S3159801DA30E820A008C200A00482104015C220A004C4\n"
-+"S3159801DA40BCA780031280003A01000000C200A0041E\n"
-+"S3159801DA500910000082104004C220A004C200A00C44\n"
-+"S3159801DA6082106002C220A00C8143C000C20000004F\n"
-+"S3159801DA70C200800082104018C2208000ACA58003A5\n"
-+"S3159801DA8002800006C203A08010BFFFD1A80500033B\n"
-+"S3159801DA908410001CC203A080C603A0A480A04003E2\n"
-+"S3159801DAA0028000FC01000000C207200C821060026F\n"
-+"S3159801DAB0C227200C8143C000C20000000520000047\n"
-+"S3159801DAC0C207000082104002C22700008143C000AD\n"
-+"S3159801DAD0C20000000310100482106004C0204000A8\n"
-+"S3159801DAE0C203A08082006001C223A080C403A0A8BB\n"
-+"S3159801DAF080A0800108BFFECAC203A078AC100011AD\n"
-+"S3159801DB0082004019A810001310BFFE7FC223A07887\n"
-+"S3159801DB10C20EE00180A3600312BFFF07C22C600109\n"
-+"S3159801DB20C20EE00210BFFF04C22C6002C200A00C14\n"
-+"S3159801DB3082106002C220A00C8143C000C20000007E\n"
-+"S3159801DB40C200800082104018C2208000ACA58003D4\n"
-+"S3159801DB5032BFFF9FA8050003A810001380A4401E9A\n"
-+"S3159801DB600880001FC403A068A224401EA604C01EF4\n"
-+"S3159801DB7010BFFF97AC10001EC404207880A0A000A7\n"
-+"S3159801DB8012BFFE940100000030BFFE9D10BFFE3FFC\n"
-+"S3159801DB908610001DE215C001C203A06082006001D3\n"
-+"S3159801DBA0C223A060C203A06482006004E605C00295\n"
-+"S3159801DBB0C223A064C203A0688200600280A5A00067\n"
-+"S3159801DBC012BFFF82C223A06880A6600002BFFFB180\n"
-+"S3159801DBD0BC10001910BFFFE2A8100013C603A06479\n"
-+"S3159801DBE0C2108000C803A060E600C0008801200129\n"
-+"S3159801DBF08600E0048400A002C823A060C623A0641E\n"
-+"S3159801DC0080A460000280009EC423A068AC10001115\n"
-+"S3159801DC1010BFFF6FA2100001C203A0A0C403A08089\n"
-+"S3159801DC20840040028328A0108528A008C803A07400\n"
-+"S3159801DC308330601882004002C403A084C231200454\n"
-+"S3159801DC40C203A08C8220400282064001852860107A\n"
-+"S3159801DC50832860088530A01882008001C23120028D\n"
-+"S3159801DC60C203A07C80A060060280001080A060118B\n"
-+"S3159801DC703280000A033FFFF78600E008C403A090AC\n"
-+"S3159801DC808328E0108728E0088330601882004003D3\n"
-+"S3159801DC90C230A004033FFFF7C403A074821062AD9B\n"
-+"S3159801DCA0C230A00A30BFFE39C803A0900B003FC00E\n"
-+"S3159801DCB0C2012004872860088608C005852860184F\n"
-+"S3159801DCC0B9306018CC03A06C8410801C833060082E\n"
-+"S3159801DCD08410800380A1A0000700003F8610E3000E\n"
-+"S3159801DCE0820840030280000D84108001840080061A\n"
-+"S3159801DCF08328A0189F30A018B928A0088210400F31\n"
-+"S3159801DD00B80F00058B30A0088210401C8609400385\n"
-+"S3159801DD1082104003C2212004C203A09480A040022D\n"
-+"S3159801DD2028800040C203A09C82007FFF8220400287\n"
-+"S3159801DD30852860108530A0188328600882008001A4\n"
-+"S3159801DD40C403A090C230A012C203A09C80A0600018\n"
-+"S3159801DD5002800009C203A080C403A0A480A0400247\n"
-+"S3159801DD6012800005C403A090C210A00C8210610015\n"
-+"S3159801DD70C230A00CC203A07080A0600412BFFE033B\n"
-+"S3159801DD80033FFFF710BFFFC6C403A074090000083C\n"
-+"S3159801DD90808900012280001488087EFFF811A0125C\n"
-+"S3159801DDA0CA11A006892F2010B32F2008893120186F\n"
-+"S3159801DDB0B929601088010019B937201889292010C6\n"
-+"S3159801DDC08B29600889312010B8070005B92F2010D2\n"
-+"S3159801DDD0B93720108801001C88012001C823A09416\n"
-+"S3159801DDE088087EFF8A086100C831A00C30BFFD9271\n"
-+"S3159801DDF080A6A00002BFFEB88210001B8624401B95\n"
-+"S3159801DE00C803A098C4084000C428C00182006001D4\n"
-+"S3159801DE1080A1000132BFFFFDC408400030BFFEAEAD\n"
-+"S3159801DE2080A0600022BFFFD5C203A070C603A09050\n"
-+"S3159801DE3003000008C410E00C82288001C230E00C6F\n"
-+"S3159801DE4010BFFFC3C203A09C8624401BC803A09899\n"
-+"S3159801DE50C4084000C428C0018200600180A1000165\n"
-+"S3159801DE6032BFFFFDC408400030BFFE9B10BFFE6560\n"
-+"S3159801DE70B810000510BFFE63B8100003A810001370\n"
-+"S3159801DE8010BFFF37A210000110BFFE2CB810001A60\n"
-+"S3159801DE90C600A00C820DFFFC82104003C220A00C84\n"
-+"S3159801DEA0C207200C82106002C227200C8143C00051\n"
-+"S3159801DEB0C200000005200000C2070000821040023F\n"
-+"S3159801DEC0C22700008143C000C2000000031010045D\n"
-+"S3159801DED082106004C0204000C203A08082006001C5\n"
-+"S3159801DEE0C223A080C403A0A880A040022ABFFF0431\n"
-+"S30D9801DEF0C203A07830BFFDCAF8\n"
-+"S7059801C000A1\n";
++"S3159801C64081C3E0089C03A060F43BA028F83BA03086\n"
++"S3159801C650FC3BA038E03B8000E43BA008E83BA010F7\n"
++"S3159801C660EC3BA018F03BA0203D2600789C03BF9890\n"
++"S3159801C6703527FFFF3739FFFFEE022008BE10000F5E\n"
++"S3159801C680EC020000E4022004A0100008C212201255\n"
++"S3159801C690A802201482086038A602205C80A00001B6\n"
++"S3159801C6A0BA102000B8402000BC17A280B416A3FF88\n"
++"S3159801C6B0B616E3FFB92F201CC214C000C233A0627C\n"
++"S3159801C6C0C2050000AA100012C223A0647FFFFF9B37\n"
++"S3159801C6D0330080002308000080A2200002800034E5\n"
++"S3159801C6E03120000080A567FF088000038810001597\n"
++"S3159801C6F0881027FFC407A074C607A06C8200A010F3\n"
++"S3159801C70080A0400322800002C207A068C020A00C26\n"
++"S3159801C710C600A0048608C0198610C004C620A004C5\n"
++"S3159801C720EE20A008C600A0048608C01AC620A00458\n"
++"S3159801C730C227A074C607A0708218400380A0000182\n"
++"S3159801C74082603FFFC227A078C200A0048208401BDE\n"
++"S3159801C750C220A004C200A00482170001C220A0042E\n"
++"S3159801C76080A760000280001D01000000C200A00C95\n"
++"S3159801C77082106002C220A00C8143C000C200000052\n"
++"S3159801C780C200800082104018C2208000AAA54004E9\n"
++"S3159801C79022800019ACA580127FFFFF68AE05C00400\n"
++"S3159801C7A080A2200012BFFFD180A567FFE01BA06879\n"
++"S3159801C7B0E41BA070E81BA078EC1BA080F01BA08856\n"
++"S3159801C7C0F41BA090F81BA0989E10001FFC1BA0A01C\n"
++"S3159801C7D081C3E0089C03A068C200A004821040119E\n"
++"S3159801C7E0C220A004AAA5400412BFFFECBA10000209\n"
++"S3159801C7F0ACA580120280000901000000C203A06066\n"
++"S3159801C800A604E002AB286010A8052004A53560109F\n"
++"S3159801C81010BFFFAAEE03A064C200A004073000006F\n"
++"S3159801C82082104003C220A004820C3FFCC600A00CD3\n"
++"S3159801C83082104003C220A00CC207600C82106002CD\n"
++"S3159801C840C227600C8143C000C20000000520000089\n"
++"S3159801C850C207400082104002C22740008143C000AF\n"
++"S3159801C860C20000000310100482106004C02040002A\n"
++"S3159801C87010BFFFD0E01BA0689801CE509801CBCC91\n"
++"S3159801C8809801CE949801CE209801CBDC9801CC24BE\n"
++"S3159801C8909801CD589801CD249801CD049801CEC41C\n"
++"S3159801C8A0FC3BA038E03B8000E43BA008E83BA010A5\n"
++"S3159801C8B0EC3BA018F03BA020F43BA028F83BA03015\n"
++"S3159801C8C0111150009C03BFB8C802000080A1200036\n"
++"S3159801C8D002800088BE10000F211010041B11400021\n"
++"S3159801C8E005260078273FFF9E253FFF9F3707FFFFC5\n"
++"S3159801C8F039260072B41420149214201C8410A28034\n"
++"S3159801C900B0136050A614E3FEA414A3FFA212220C3E\n"
++"S3159801C910B616E3FF33100000B817207880892100F6\n"
++"S3159801C9202280003B80892010C2068000C602400002\n"
++"S3159801C9308608C0018288E0101280007E8C08E0404B\n"
++"S3159801C9408088E080128000E98A103F7F80A1A0004C\n"
++"S3159801C9501280007F8A103FBF030000608210C001D9\n"
++"S3159801C960C22680008143C000C20000008088E4018D\n"
++"S3159801C97012800083821020028608C0128088E028DF\n"
++"S3159801C980028000678208E0028A1020028E11400711\n"
++"S3159801C9908088E008028000CF80A060003280000283\n"
++"S3159801C9A08608FFFC8A1420180D000008C201400071\n"
++"S3159801C9B082104006C2214000CA00A0808213604CB2\n"
++"S3159801C9C08610C005C620A080C200400080886100FC\n"
++"S3159801C9D03280000F80892010C200A08080A060005C\n"
++"S3159801C9E02280000B80892010C200A008C600A08072\n"
++"S3159801C9F0C62040008143C000C20000008210210079\n"
++"S3159801CA00C2260000C020A0808089201022800018AC\n"
++"S3159801CA1080892400C0244000C200A084820060015D\n"
++"S3159801CA20C220A084C200A08080A06000228000104D\n"
++"S3159801CA30808924008213604CC2004000808861007E\n"
++"S3159801CA403280000B80892400C200A008C600A0800D\n"
++"S3159801CA50C62040008143C000C20000008210210018\n"
++"S3159801CA60C2260000C020A080808924000280001D73\n"
++"S3159801CA708613604C82136054D800C000860B20033D\n"
++"S3159801CA80C6204000808B200132800040CA00A03425\n"
++"S3159801CA90808B200202800003821020018E104007AD\n"
++"S3159801CAA0C200A08080A060000280000E8213604CB4\n"
++"S3159801CAB0C2004000808861001280000A01000000CF\n"
++"S3159801CAC0C200A008C600A080C62040008143C000CD\n"
++"S3159801CAD0C200000082102100C2260000C020A0805A\n"
++"S3159801CAE0C802000080A1200012BFFF8E8089210014\n"
++"S3159801CAF0E01BA048E41BA050E81BA058EC1BA060C3\n"
++"S3159801CB00F01BA068F41BA070F81BA0789E10001F5C\n"
++"S3159801CB10FC1BA08081C3E0089C03A04880A060000C\n"
++"S3159801CB2002BFFFA60100000010BFFF9F8608FFFC09\n"
++"S3159801CB308088E080128000728A103F6F80A000067C\n"
++"S3159801CB408A6020008A097FC08A017FEFC20240006D\n"
++"S3159801CB5082084005C2224000030000608210C0018D\n"
++"S3159801CB60C22680008143C000C20000008088E4018B\n"
++"S3159801CB7022BFFF838608C012821020028E104007BA\n"
++"S3159801CB8010BFFF7F8608C013C601400080A0E00051\n"
++"S3159801CB9016BFFFC01708000029000040AA102001FF\n"
++"S3159801CBA08088C00B1280003F880160088C08C01BE2\n"
++"S3159801CBB080A1A009188000388608C0198329A00287\n"
++"S3159801CBC0C207000181C0400001000000DE00A038C4\n"
++"S3159801CBD080A3E000028000CB0100000080A0E00065\n"
++"S3159801CBE00280002D01000000EA2160048143C00003\n"
++"S3159801CBF0C20000008C11800BCC2140008143C000FB\n"
++"S3159801CC00C2000000C200A03080A040042280000229\n"
++"S3159801CC10C800A02CC820A034E82600001080002760\n"
++"S3159801CC208A100004C200A028FA004000FA20800069\n"
++"S3159801CC30FA006004FA20A004FA006008FA20A00815\n"
++"S3159801CC40FA00600CFA20A00CFA006010FA20A010E5\n"
++"S3159801CC50FA006014FA20A014FA006018FA20A018B5\n"
++"S3159801CC60FA00601CFA20A01CFA006020FA20A02085\n"
++"S3159801CC70C2006024C220A02403300000FA00A02834\n"
++"S3159801CC8082008001C227602480A0E00012BFFFD7EE\n"
++"S3159801CC90010000008143C000C2000000CC21400081\n"
++"S3159801CCA0C200A03080A0400422800002C800A02CB7\n"
++"S3159801CCB0C820A0348A100004C601000080A0E000B4\n"
++"S3159801CCC026BFFFB98088C00B10BFFF73808B2002E7\n"
++"S3159801CCD032BFFF358608FFFC0310100482106004EA\n"
++"S3159801CCE0C020400030BFFF3580A1A00002BFFF9849\n"
++"S3159801CCF0821060C010BFFF968A38000110BFFFFBF3\n"
++"S3159801CD008210201003101004BA1023D082106014D8\n"
++"S3159801CD10FA20400080A0E00012BFFFB40100000095\n"
++"S3159801CD2030BFFFDDC201600480A0600003101004CB\n"
++"S3159801CD3082106018FA0040002280006BBA0F7FFDBE\n"
++"S3159801CD40BA176002FA20400080A0E00012BFFFA740\n"
++"S3159801CD500100000030BFFFD0EC01600480A5A0005F\n"
++"S3159801CD6022800005AC10206480A5A00122800002D3\n"
++"S3159801CD70AC1023E81510100403000008BA12A01885\n"
++"S3159801CD80DE074000822BC001C22740001F0000C366\n"
++"S3159801CD908212A0049E13E140C02040009412A01470\n"
++"S3159801CDA010800004BA102041028000D001000000D2\n"
++"S3159801CDB0C20280008330601482086007833740017D\n"
++"S3159801CDC08088600122BFFFF99E83FFFF0310100040\n"
++"S3159801CDD0C200400080A5A3E8028000A680A5A064B1\n"
++"S3159801CDE0028000B280A5A00A2280009E3B004030B6\n"
++"S3159801CDF03B101000C22740001F00000803101004C2\n"
++"S3159801CE0082106018FA004000BA17400FFA204000C5\n"
++"S3159801CE1080A0E00012BFFF750100000030BFFF9EA1\n"
++"S3159801CE20FA016004031010048210601CDE004000B1\n"
++"S3159801CE30BA2BC01DFA20400080A0E00002BFFF96E1\n"
++"S3159801CE4001000000C2024000C221600430BFFF68A1\n"
++"S3159801CE50C200A03880A0600022BFFF6280A0E000D7\n"
++"S3159801CE60C200A03C80A0600032BFFF5E80A0E000B7\n"
++"S3159801CE70BA102001FA20A03C8143C000C2000000EC\n"
++"S3159801CE808E17400780A0E00012BFFF5801000000EE\n"
++"S3159801CE9030BFFF81FA016004031010048210601CF0\n"
++"S3159801CEA0DE004000BA17400FFA20400080A0E0004B\n"
++"S3159801CEB002BFFF7901000000C2024000C22160044E\n"
++"S3159801CEC030BFFF4BC201600480A0600003101000C0\n"
++"S3159801CED082106018FA00400032BFFF9BBA176002B1\n"
++"S3159801CEE0BA0F7FFDFA20400080A0E00012BFFF3FF5\n"
++"S3159801CEF00100000030BFFF6810BFFF9FAC1020648F\n"
++"S3159801CF00C020A054C020A058C020A05CC020A0601A\n"
++"S3159801CF10C020A064EC00A01CC200A00CD400A020E4\n"
++"S3159801CF20EE00A010BB2AA004C220A044BC10001D8C\n"
++"S3159801CF30EE20A048BA05801DC220A04CC220A05060\n"
++"S3159801CF40C020A088EC20A068EC20A070EC20A074EA\n"
++"S3159801CF5080A2A0000280000CFA20A06C8210001614\n"
++"S3159801CF6015200000C0204000D4206004C02060082D\n"
++"S3159801CF70C020600C8200601080A0401D12BFFFFA8D\n"
++"S3159801CF80010000008205801E15008000FA007FF4DA\n"
++"S3159801CF90BA17400AFA207FF4C020A0788143C000CE\n"
++"S3159801CFA0C20000000310100482106010EC204000AB\n"
++"S3159801CFB0C020A07CD400A020EC00A01480A2A000E0\n"
++"S3159801CFC002800012AC0DBFE0BA1020001080000359\n"
++"S3159801CFD082100016820060A0DE204000BA07600128\n"
++"S3159801CFE080A2801D12BFFFFC9E1000019402BFFF14\n"
++"S3159801CFF0BA05A0A0832AA0028200400A8328600568\n"
++"S3159801D00094058001AC00401DD420A07CEC20A04062\n"
++"S3159801D01003300000FA00A02882008001C22760240C\n"
++"S3159801D0201F0000080310100482106018FA004000CF\n"
++"S3159801D030BA17400FFA2040008143C000C200000091\n"
++"S3159801D04082102001C220A0388143C000C20000008E\n"
++"S3159801D05080A0E00012BFFEE50100000030BFFF0E80\n"
++"S3159801D0608228401D3B00402010BFFF628210401D60\n"
++"S3159801D0703B0040308228401D3B101000C2274000DB\n"
++"S3159801D0801F0000080310100482106018FA0040006F\n"
++"S3159801D090BA17400FFA20400080A0E00012BFFED3D5\n"
++"S3159801D0A00100000030BFFEFC3B0040308228401D45\n"
++"S3159801D0B03B0000308210401D3B101000C2274000F3\n"
++"S3159801D0C01F0000080310100482106018FA0040002F\n"
++"S3159801D0D0BA17400FFA20400080A0E00012BFFEC3A5\n"
++"S3159801D0E00100000030BFFEECC200A08882106001EA\n"
++"S3159801D0F0C220A08810BFFF3703101000E43BA00898\n"
++"S3159801D100FC3BA038E03B8000E83BA010EC3BA01824\n"
++"S3159801D110F03BA020F43BA028F83BA0309C03BF40ED\n"
++"S3159801D12003116C00053D4040821060148410A00FD5\n"
++"S3159801D130C4204000092600780316007F821063FCFC\n"
++"S3159801D140C2004000C4004000C4212280A61122805A\n"
++"S3159801D150C4006004C424E004C4006008C424E00840\n"
++"S3159801D160C400600CC424E00CC4006010C424E01010\n"
++"S3159801D170C4006014C424E014C4006018C424E018E0\n"
++"S3159801D180C400601CC424E01CC4006020C424E020B0\n"
++"S3159801D190C4006024C424E024C224E0280511500068\n"
++"S3159801D1A082103FFF8610A00CC220C0008610A10CE9\n"
++"S3159801D1B0C220C0008610A20882102044C220C00056\n"
++"S3159801D1C08A10261A8210A200CA204000C024E08044\n"
++"S3159801D1D0C2012280C024E038C224E02CC224E03463\n"
++"S3159801D1E0BE10000FC204E004C224E030C024E03C23\n"
++"S3159801D1F08143C000C2000000C024E084030C50D3D0\n"
++"S3159801D20082106147C224E08C834800008210602016\n"
++"S3159801D21081884000821020108410A008C2208000C6\n"
++"S3159801D22082102400C220800082102100C220800032\n"
++"S3159801D230031140008210606084102003C4204000CE\n"
++"S3159801D240C200C00082106080C220C0000327FFFF81\n"
++"S3159801D250821063FF2D008000C223A0B42B06000024\n"
++"S3159801D260033FFFF7821062ADC233A0BEB610000726\n"
++"S3159801D27080A6E00002BFFFFE010000008E29C01BB8\n"
++"S3159801D280808EE002128000A601000000B68EE001B1\n"
++"S3159801D29002BFFFF701000000C204E03880A06000D9\n"
++"S3159801D2A00280004D01000000C204E03C80A06000AD\n"
++"S3159801D2B01280004901000000FA04E04CC21760127E\n"
++"S3159801D2C08488600212800044881000028088600178\n"
++"S3159801D2D00280004184106002C4376012840760801E\n"
++"S3159801D2E0C604E04880A0800322800002C404E0447A\n"
++"S3159801D2F08088600402800084C424E04CFC0760089E\n"
++"S3159801D300DA17600CCA17600EC4176012832B601067\n"
++"S3159801D3108D296010833060108D31A010C60F800161\n"
++"S3159801D32098078001A40780068088A0081280004289\n"
++"S3159801D3308730E004C41760128088A0101280008498\n"
++"S3159801D3409E102011C41760128088A0200280008A3E\n"
++"S3159801D350B808E0FFC417601280A0E0040280028E2C\n"
++"S3159801D3608088A040028000729E10203AC41320043F\n"
++"S3159801D37080A0A0000280000F01000000F007600461\n"
++"S3159801D380C40B200680A0A02B0280008AB4006028D6\n"
++"S3159801D3901880008380A0A006028000CA80A0A011F0\n"
++"S3159801D3A0028000C880A0A000228000838400602AA1\n"
++"S3159801D3B0C204E08882106010C224E0887FFFFB7067\n"
++"S3159801D3C09010001DC204E03880A0600012BFFFB71C\n"
++"S3159801D3D001000000C204E03C80A0600002BFFFA4E7\n"
++"S3159801D3E088102400031150008410600CC820800016\n"
++"S3159801D3F007000008051010048410A018CA008000C0\n"
++"S3159801D40086294003C620800082106008C820400003\n"
++"S3159801D410C024E038C024E03C8143C000C20000002B\n"
++"S3159801D420031140000500010082106050C42040009D\n"
++"S3159801D43030BFFF8F9E102006B808E0FFB41F200466\n"
++"S3159801D440C417601280A0001A8530A006B440200047\n"
++"S3159801D4508408A00180A68002128000350100000090\n"
++"S3159801D46080A7200412BFFFC280A3E0060280009C19\n"
++"S3159801D47080A3E0110280009F841BE0018C1BE03A97\n"
++"S3159801D48080A0000284603FFF80A000068C603FFF69\n"
++"S3159801D490841080068528A0038C100002F4074000AA\n"
++"S3159801D4A08A0140068D296010A931A01080A5001A1D\n"
++"S3159801D4B01880002901000000F407600480A5001A6D\n"
++"S3159801D4C01880002580A3E0061280000480A0A0138E\n"
++"S3159801D4D008800021010000008D31A01080A1A09A3A\n"
++"S3159801D4E028800087C023A088C204E088821060083B\n"
++"S3159801D4F0C224E088C217601080A0600012BFFFB0F6\n"
++"S3159801D500010000007FFFFC519010001D80A22000B1\n"
++"S3159801D51012BFFF620100000030BFFFA97FFFFB84A5\n"
++"S3159801D5200100000010BFFF5BB68EE001C204E088DF\n"
++"S3159801D530821060209010001DC224E0887FFFFC4372\n"
++"S3159801D5400100000010BFFFF380A2200010BFFFBCAE\n"
++"S3159801D550B808E0FFC204E088821060089010001DA8\n"
++"S3159801D560C224E0887FFFFC390100000010BFFFE963\n"
++"S3159801D57080A2200080A0E00422800003DE0B20090F\n"
++"S3159801D580DE0B2006C404E0889E0BE0FF8410A004FD\n"
++"S3159801D590C424E08810BFFFABB41F200480A0A03A32\n"
++"S3159801D5A00280004880A0A03C12BFFF8201000000C3\n"
++"S3159801D5B08400602A80A600020ABFFF7E010000004F\n"
++"S3159801D5C0F20B2029B2066001B32E6003B206401A07\n"
++"S3159801D5D080A600190ABFFF7701000000C40F801AC0\n"
++"S3159801D5E080A0A02B2280000B840660021880020876\n"
++"S3159801D5F080A0A0060280003280A0A011028000308F\n"
++"S3159801D60080A0A00012BFFF6B010000008406600293\n"
++"S3159801D61080A600020ABFFF670100000084078019EF\n"
++"S3159801D620F408A001B406A001B52EA003B40680198A\n"
++"S3159801D63080A6001A0ABFFF5F01000000C40F801977\n"
++"S3159801D64080A0A02B2280000B8406A002188002CA13\n"
++"S3159801D65080A0A0060280001B80A0A011028000195C\n"
++"S3159801D66080A0A00012BFFF53010000008406A0020B\n"
++"S3159801D67080A600020ABFFF4F010000008407801AA6\n"
++"S3159801D680F208A001B2066001B32E6003B206401AF1\n"
++"S3159801D69080A600190ABFFF4701000000C40F801A2F\n"
++"S3159801D6A080A0A0110280000680A0A03A0280000402\n"
++"S3159801D6B080A0A00612BFFF3F01000000B410001918\n"
++"S3159801D6C080A0800F12BFFF3B80A1801A12BFFF393D\n"
++"S3159801D6D080A3E00612BFFF6880A3E011C814A00CCE\n"
++"S3159801D6E0853120028408A03C10BFFF6D8C10000282\n"
++"S3159801D6F08C10200810BFFF6A8410200880A3E006CA\n"
++"S3159801D70002800266C023A0A4D217601080A260008E\n"
++"S3159801D7101280000701000000C404E018820040024C\n"
++"S3159801D72092A040142280000292102001C207400064\n"
++"S3159801D73082007FFF82204014828240012A8001BBA9\n"
++"S3159801D740C023A06C81802000010000000100000028\n"
++"S3159801D75001000000967040098202FFFFC223A06C67\n"
++"S3159801D760C8076004A2078014C023A0A0E223A0A83A\n"
++"S3159801D77080A720041280000AAE210014C413200445\n"
++"S3159801D7808328A0108528A00883306018820040025B\n"
++"S3159801D7908328601083306010C223A0A08208E0FF1E\n"
++"S3159801D7A0C223A09082100017E823A078AE10001E1D\n"
++"S3159801D7B0C023A08CBC100001C023A068C023A0641C\n"
++"S3159801D7C039200000DA33A0AEDE23A094D223A0B08C\n"
++"S3159801D7D0D623A0B8CA23A098D823A09C8210001457\n"
++"S3159801D7E0F2074000B2264001C203A0B080A64001CC\n"
++"S3159801D7F034800002B2100001C403A09080A0A00456\n"
++"S3159801D8000280019A82100019C403A0ACC203A098A1\n"
++"S3159801D8108220400282007FD88206400185286010C6\n"
++"S3159801D8208530A0188328600882008001C403A09CD3\n"
++"S3159801D830C230A004C203A09480A06006028001AD04\n"
++"S3159801D84080A0601112800007840660088328A010C2\n"
++"S3159801D8508528A0088330601882004002C234A0044B\n"
++"S3159801D860C204E07C80A060001280002C01000000B8\n"
++"S3159801D87010800011B4102002C400600C8088A002A8\n"
++"S3159801D8800280000901000000C200400080A06000EB\n"
++"S3159801D89006800005010000008E29C01A7FFFFAA4B0\n"
++"S3159801D8A001000000C204E07C80A060001280001B89\n"
++"S3159801D8B001000000C204E03880A0600002BFFEC0EB\n"
++"S3159801D8C001000000C204E03C80A0600012BFFEBCCB\n"
++"S3159801D8D001000000821000078088600212BFFFEFE6\n"
++"S3159801D8E001000000C204E070C404E07480A0400204\n"
++"S3159801D8F012BFFFE201000000C404E07880A0A000F6\n"
++"S3159801D90012BFFFDE01000000C204E07C80A0600027\n"
++"S3159801D91002BFFFE901000000C404E07CC204E07C78\n"
++"S3159801D920C2004000C224E07CB000A006821DC01847\n"
++"S3159801D9308A886001128001A780886003128001F1AC\n"
++"S3159801D9408A8DE0030280000E821000148210200452\n"
++"S3159801D9508A20400580A14014388000028A1000145C\n"
++"S3159801D96080A160000280024580A16001C20DC000BD\n"
++"S3159801D970128000E6C228A00682250005B53060020D\n"
++"S3159801D98080A6A0002280000D820680058205C0052A\n"
++"S3159801D990B52EA0029E26001798068001C600400063\n"
++"S3159801D9A0C623C0018200600480A3000112BFFFFC58\n"
++"S3159801D9B0010000008206800580A500010880005AB2\n"
++"S3159801D9C0B42500018606BFFF80A0E00B08800214EB\n"
++"S3159801D9D08605C0019E0080018A03E0068A194003E4\n"
++"S3159801D9E0808960031280020E8400A0058420801726\n"
++"S3159801D9F080A0A002188000038A1020018A102000B6\n"
++"S3159801DA00808960010280020698103FFA9823000FD8\n"
++"S3159801DA10848B20030280000F8A100001D60DC00165\n"
++"S3159801DA20D62E0001808B20020280000A8A006001AE\n"
++"S3159801DA30D80DC005D82E000580A0A0031280000538\n"
++"S3159801DA408A006002D80DC005D82E00058A006003A9\n"
++"S3159801DA5086008003B4268002821000038400800F1A\n"
++"S3159801DA609E0EBFFC8400A0068603C0038420800115\n"
++"S3159801DA70C8004000C82080018200600480A0C001CF\n"
++"S3159801DA8032BFFFFDC800400080A6800F02800026A5\n"
++"S3159801DA908201400FC40DC001C42E000184006001AB\n"
++"S3159801DAA080A500020880002001000000C60DC00272\n"
++"S3159801DAB0C62E00028400600280A500020880001A22\n"
++"S3159801DAC001000000C60DC002C62E00028400600344\n"
++"S3159801DAD080A500020880001401000000C60DC0024E\n"
++"S3159801DAE0C62E00028400600480A500020880000EFC\n"
++"S3159801DAF001000000C60DC002C62E00028400600512\n"
++"S3159801DB0080A500020880000882006006C60DC00242\n"
++"S3159801DB1080A5000108800004C62E0002C40DC0012C\n"
++"S3159801DB20C42E00017FFFFA850100000080A2200023\n"
++"S3159801DB3002BFFE2301000000F223A08CF404E074D6\n"
++"S3159801DB40C404E06C8206A01080A0400222800002E4\n"
++"S3159801DB50C204E068C026A00CC406A00484088016F6\n"
++"S3159801DB6084108014C426A004F026A008C406A00C2C\n"
++"S3159801DB708410A001C426A00CC406A00484108015A4\n"
++"S3159801DB80C426A004C603A0B4C406A00484088003CE\n"
++"S3159801DB90C426A004C224E074C404E070821840022A\n"
++"S3159801DBA080A0000182603FFFC224E078050800004A\n"
++"S3159801DBB0C206A00482104002C226A00480A6600074\n"
++"S3159801DBC032800007C203A068C206A004053000008F\n"
++"S3159801DBD082104002C226A004C203A0688400600590\n"
++"S3159801DBE08528A002860740028200602EC623A0706F\n"
++"S3159801DBF0820040018607400180A6401E1A80006D6A\n"
++"S3159801DC00C623A07482278019C223A0808204401952\n"
++"S3159801DC10BC10001980A7A00002800075C223A07CC1\n"
++"S3159801DC20C203A064C403A06CA01000198218400214\n"
++"S3159801DC30C223A084C203A08480A06000128000033E\n"
++"S3159801DC4031100000313000007FFFFA3C01000000DE\n"
++"S3159801DC5080A2200002BFFDDA80A7A7FF08800003F3\n"
++"S3159801DC608610001E861027FFC404E074C804E06C71\n"
++"S3159801DC708200A01080A0400422800002C204E068BD\n"
++"S3159801DC80C224E074C804E0708218400480A00001A0\n"
++"S3159801DC9082603FFFC224E078C020A00CC200A00495\n"
++"S3159801DCA08208401682104003C220A004E220A008F0\n"
++"S3159801DCB0C200A00482104015C220A004A0A40003AB\n"
++"S3159801DCC01280001901000000C200A00482104018B9\n"
++"S3159801DCD0C220A004C200A00C82106002C220A00C2F\n"
++"S3159801DCE08143C000C2000000C20080008210401C1F\n"
++"S3159801DCF0C2208000BCA7800302800127C203A064CA\n"
++"S3159801DD0010BFFFD2A2044003C20DE00180A16003B7\n"
++"S3159801DD1012BFFF1AC22E2001C20DE00210BFFF17D3\n"
++"S3159801DD20C22E2002C200A00C82106002C220A00C52\n"
++"S3159801DD308143C000C2000000C20080008210401CCE\n"
++"S3159801DD40C2208000BCA7800332BFFFC0A204400353\n"
++"S3159801DD50CA03A07CC403A080A2100005CC03A068C6\n"
++"S3159801DD60C603A070C803A07480A0801008800031F3\n"
++"S3159801DD7082208010CC23A068C223A080C623A070DD\n"
++"S3159801DD8082014010C823A074C223A07C10BFFFAAA9\n"
++"S3159801DD90BC1000108488A04012BFFDE588100002CF\n"
++"S3159801DDA09E10001B8C10200810BFFDBD8410200802\n"
++"S3159801DDB0C2174001C223A080C203A06882006001F5\n"
++"S3159801DDC0C223A068C2074002C223A07CC203A070E6\n"
++"S3159801DDD082006004C223A070C203A074820060020C\n"
++"S3159801DDE080A7A00012BFFF8FC223A07480A66000EF\n"
++"S3159801DDF0028000E8C203A064C403A06CA0100019B5\n"
++"S3159801DE008218400210BFFFD3C223A08480A0A03AF3\n"
++"S3159801DE1002BFFE2B80A0A03C12BFFD660100000048\n"
++"S3159801DE2010BFFDFC8406600210BFFE4E9610001BC3\n"
++"S3159801DE30C2110000CA00C00080A0A0008C01A001F8\n"
++"S3159801DE408600E0040280010088012002CA23A07C92\n"
++"S3159801DE50CC23A068C623A070C823A074BC10000266\n"
++"S3159801DE6010BFFF75C223A080C403A064C603A0A0F7\n"
++"S3159801DE70860080038528E0108728E008C803A09CBF\n"
++"S3159801DE808530A01884008003C603A0ACC431200451\n"
++"S3159801DE90C403A09884208003840640028728A01092\n"
++"S3159801DEA08528A0088730E0188400C002C431200272\n"
++"S3159801DEB0C403A09480A0A0060280000E80A0A011A1\n"
++"S3159801DEC032800009C203A09C8200600885286010F0\n"
++"S3159801DED0832860088530A01882008001C234A00486\n"
++"S3159801DEE0C203A09CC413A0BEC430600A30BFFE5DB5\n"
++"S3159801DEF0C204A00485306018872860188610C0026D\n"
++"S3159801DF00B5286008853060080B003FC0C803A08C0F\n"
++"S3159801DF10B40E800580A120008210C01A0700003F28\n"
++"S3159801DF208610E300840880030280000D8210400267\n"
++"S3159801DF308200400485286018B1306018B5286008B9\n"
++"S3159801DF4084108018B40E80058B3060088410801A6E\n"
++"S3159801DF508609400384108003C424A004C403A0A4A2\n"
++"S3159801DF6080A080012880007BC203A0888400BFFF1F\n"
++"S3159801DF708220800185286010832860088530A01842\n"
++"S3159801DF8082008001C234A012C203A08880A06000DA\n"
++"S3159801DF9002800009C203A064C403A06C80A0400259\n"
++"S3159801DFA032800006C203A090C214A00C82106100B0\n"
++"S3159801DFB0C234A00CC203A09080A0600412BFFE29AF\n"
++"S3159801DFC0C203A09CC413A0BEC430600A30BFFE250C\n"
++"S3159801DFD080A5200002BFFED40100000086053FFF00\n"
++"S3159801DFE080A0E00B0880009B8088600312800099CE\n"
++"S3159801DFF08200A0058220401780A060021880000345\n"
++"S3159801E00086102001861020008088E0010280009108\n"
++"S3159801E01086103FFA8620C0028288E0030280000CAF\n"
++"S3159801E0208088E002F40DC0000280000AF428A00658\n"
++"S3159801E030C60DE001C62E200180A06003128000055E\n"
++"S3159801E0408A102002C60DE002C62E20028A1000010F\n"
++"S3159801E0509E05C001B425000184008001860EBFFC8F\n"
++"S3159801E0608210000F8400A0069E03C00384208001BD\n"
++"S3159801E070C8004000C82080018200600480A3C001C6\n"
++"S3159801E08032BFFFFDC800400080A6800312BFFE8202\n"
++"S3159801E0908201400330BFFEA40500000880888004F1\n"
++"S3159801E0A02280001484093EFFCC14A012F414A00611\n"
++"S3159801E0B08529A010B329A0088530A0188D2EA01007\n"
++"S3159801E0C0840080198D31A0188528A010B52EA00836\n"
++"S3159801E0D08530A0108C01801A8D29A0108D31A01041\n"
++"S3159801E0E0840080068400A001C423A0A484093EFF6D\n"
++"S3159801E0F088092100C434A00C10BFFD84C823A088C8\n"
++"S3159801E1008535200180A0A0002280000DC203A09829\n"
++"S3159801E1108400800282100017840080179E260017BB\n"
++"S3159801E120C6104000C633C0018200600280A08001FB\n"
++"S3159801E13012BFFFFC01000000C203A098808860010D\n"
++"S3159801E14002BFFE7982053FFF10BFFE76C40DC0015E\n"
++"S3159801E15080A0600022BFFF99C203A090C414A00CAE\n"
++"S3159801E1600300000882288001C234A00C10BFFF88E2\n"
++"S3159801E170C203A08880A0A03A02BFFD5280A0A03C0D\n"
++"S3159801E18012BFFC8C0100000010BFFD3A8406A00264\n"
++"S3159801E1908410001AC603A06C80A040031280000662\n"
++"S3159801E1A001000000C600A00C820F7FFC821040037C\n"
++"S3159801E1B0C220A00CC206A00C82106002C226A00C36\n"
++"S3159801E1C08143C000C200000005200000C2068000FD\n"
++"S3159801E1D082104002C22680008143C000C20000001E\n"
++"S3159801E1E00310100482106004C0204000C203A0648A\n"
++"S3159801E1F082006001C223A064C403A0B880A08001F4\n"
++"S3159801E20008BFFC26C203A078FC03A08082004019AF\n"
++"S3159801E210E203A07C10BFFD73C223A078821000038D\n"
++"S3159801E2209E260017C4084000C42BC00182006001D5\n"
++"S3159801E230C403A0A880A0800132BFFFFCC408400097\n"
++"S3159801E24030BFFE39A210000510BFFEC88410000128\n"
++"S3159801E250821000179E260017C4084000C42BC001DF\n"
++"S3159801E26082006001C403A0A880A0800132BFFFFC90\n"
++"S3159801E270C408400030BFFE2C10BFFDC182100014A7\n"
++"S7059801C000A1\n"
++;
 diff -ruN a/drivers/net/ethernet/synopsys/gmac/Makefile b/drivers/net/ethernet/synopsys/gmac/Makefile
 --- a/drivers/net/ethernet/synopsys/gmac/Makefile	1970-01-01 03:00:00.000000000 +0300
-+++ b/drivers/net/ethernet/synopsys/gmac/Makefile	2026-11-27 07:11:04.000000000 +0300
++++ b/drivers/net/ethernet/synopsys/gmac/Makefile	2026-12-13 17:42:55.000000000 +0300
 @@ -0,0 +1,9 @@
 +#
 +# Makefile for the Synopsys GMAC
@@ -23995,7 +25225,7 @@ diff -ruN a/drivers/net/ethernet/synopsys/gmac/Makefile b/drivers/net/ethernet/s
 +
 +obj-$(CONFIG_SYNOPSYS_GMAC) += gmac.o
 +
-+gmac-objs := gmac-napi.o gmac_ethtool.o gmac_phy.o gmac_desc.o gmac_offload.o
++gmac-objs := gmac-napi.o gmac-test.o gmac-ethtool.o gmac-phy.o gmac-desc.o gmac-offload.o
 diff -ruN a/drivers/net/ethernet/synopsys/Kconfig b/drivers/net/ethernet/synopsys/Kconfig
 --- a/drivers/net/ethernet/synopsys/Kconfig	2026-12-06 03:09:31.000000000 +0300
 +++ b/drivers/net/ethernet/synopsys/Kconfig	2026-12-07 20:16:30.000000000 +0300
